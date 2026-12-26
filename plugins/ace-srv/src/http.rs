@@ -2,18 +2,28 @@
 //! once per tick, so a slow Discord API never holds up the server. Honours Discord's 429 `retry_after`.
 
 use crate::state::State;
+use futures_util::future::{Either, join, select};
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
-use wasi::http::outgoing_handler;
-use wasi::http::types::{
-    Fields, FutureIncomingResponse, IncomingBody, IncomingResponse, Method as WMethod, OutgoingBody, OutgoingRequest,
-    Scheme,
+use wasip3::clocks::monotonic_clock::wait_for;
+use wasip3::http::client;
+use wasip3::http::types::{
+    Fields, Method as WMethod, Request as OutgoingRequest, RequestOptions,
+    Response as IncomingResponse, Scheme,
 };
-use wasi::io::streams::{InputStream, StreamError};
+use wasip3::wit_bindgen::StreamResult;
 
 const MAX_IN_FLIGHT: usize = 6;
 const MAX_ATTEMPTS: u8 = 4;
-const USER_AGENT: &str = concat!("DiscordBot (https://github.com/ashfaqizop/ace-studio, ", env!("CARGO_PKG_VERSION"), ") Ace-SRV");
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const USER_AGENT: &str = concat!(
+    "DiscordBot (https://github.com/ashfaqizop/ace-studio, ",
+    env!("CARGO_PKG_VERSION"),
+    ") Ace-SRV"
+);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
@@ -68,6 +78,19 @@ impl Request {
         }
     }
 
+    fn contains_path_secret(&self) -> bool {
+        self.path.starts_with("/api/v10/interactions/")
+            || (!matches!(self.method, Method::Get) && self.path.starts_with("/api/v10/webhooks/"))
+    }
+
+    fn log_path(&self) -> &str {
+        if self.contains_path_secret() {
+            "<private Discord endpoint>"
+        } else {
+            &self.path
+        }
+    }
+
     pub fn json(mut self, body: &serde_json::Value) -> Self {
         self.body = Some(body.to_string().into_bytes());
         self
@@ -84,14 +107,8 @@ impl Request {
     }
 }
 
-/// One request on the wire. Field order is drop order: child resources go before their parents.
 struct InFlight {
-    stream: Option<InputStream>,
-    body: Option<IncomingBody>,
-    response: Option<IncomingResponse>,
-    future: Option<FutureIncomingResponse>,
-    status: u16,
-    buf: Vec<u8>,
+    result: Receiver<Result<Response, String>>,
     req: Request,
 }
 
@@ -101,98 +118,111 @@ pub struct Http {
     in_flight: Vec<InFlight>,
     /// Global pause after a global rate limit.
     paused_until: Option<Instant>,
-    /// Requests that failed to start; their callbacks run on the next pump.
-    failed: Vec<(Callback, Response)>,
     pub debug: bool,
 }
 
-enum Poll {
-    Pending,
-    Done,
-    Failed(String),
+fn start(req: &Request) -> impl Future<Output = Result<Response, String>> + 'static {
+    let method = req.method;
+    let host = req.host;
+    let path = req.path.clone();
+    let auth = req.auth.clone();
+    let body = req.body.clone();
+    async move {
+        let request = send(method, host, &path, auth.as_deref(), body);
+        match select(
+            pin!(request),
+            pin!(wait_for(REQUEST_TIMEOUT.as_nanos() as u64)),
+        )
+        .await
+        {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => Err("request timed out".into()),
+        }
+    }
 }
 
-fn start(req: &Request) -> Result<FutureIncomingResponse, String> {
-    let mut headers: Vec<(String, Vec<u8>)> = vec![("user-agent".into(), USER_AGENT.as_bytes().to_vec())];
-    if let Some(auth) = &req.auth {
+async fn send(
+    method: Method,
+    host: &str,
+    path: &str,
+    auth: Option<&str>,
+    bytes: Option<Vec<u8>>,
+) -> Result<Response, String> {
+    let mut headers = vec![("user-agent".into(), USER_AGENT.as_bytes().to_vec())];
+    if let Some(auth) = auth {
         headers.push(("authorization".into(), auth.as_bytes().to_vec()));
     }
-    if let Some(body) = &req.body {
+    if let Some(bytes) = &bytes {
         headers.push(("content-type".into(), b"application/json".to_vec()));
-        headers.push(("content-length".into(), body.len().to_string().into_bytes()));
+        headers.push((
+            "content-length".into(),
+            bytes.len().to_string().into_bytes(),
+        ));
     }
-    let fields = Fields::from_list(&headers).map_err(|e| format!("bad header: {e:?}"))?;
-    let out = OutgoingRequest::new(fields);
-    let method = match req.method {
+    let fields = Fields::from_list(&headers).map_err(|_| "invalid request headers")?;
+    let options = RequestOptions::new();
+    options
+        .set_connect_timeout(Some(5_000_000_000))
+        .map_err(|_| "could not set connection timeout")?;
+
+    let (writer, contents) = match bytes {
+        Some(data) => {
+            let (mut tx, rx) = wasip3::wit_stream::new();
+            let writer = async move { tx.write_all(data).await.is_empty() };
+            (Some(writer), Some(rx))
+        }
+        None => (None, None),
+    };
+    let (trailers, input) = wasip3::wit_future::new(|| Ok(None));
+    drop(trailers);
+    let (request, _) = OutgoingRequest::new(fields, contents, input, Some(options));
+    let method = match method {
         Method::Get => WMethod::Get,
         Method::Post => WMethod::Post,
         Method::Put => WMethod::Put,
         Method::Patch => WMethod::Patch,
         Method::Delete => WMethod::Delete,
     };
-    out.set_method(&method).map_err(|()| "bad method".to_string())?;
-    out.set_scheme(Some(&Scheme::Https)).map_err(|()| "bad scheme".to_string())?;
-    out.set_authority(Some(req.host)).map_err(|()| "bad host".to_string())?;
-    out.set_path_with_query(Some(&req.path)).map_err(|()| "bad path".to_string())?;
-    let body = out.body().map_err(|()| "request body unavailable".to_string())?;
-    let future = outgoing_handler::handle(out, None).map_err(|e| format!("{e:?}"))?;
-    {
-        let stream = body.write().map_err(|()| "request stream unavailable".to_string())?;
-        if let Some(bytes) = &req.body {
-            for chunk in bytes.chunks(4096) {
-                stream.blocking_write_and_flush(chunk).map_err(|e| format!("write failed: {e:?}"))?;
-            }
-        }
-    }
-    OutgoingBody::finish(body, None).map_err(|e| format!("{e:?}"))?;
-    Ok(future)
-}
+    request.set_method(&method).map_err(|()| "invalid method")?;
+    request
+        .set_scheme(Some(&Scheme::Https))
+        .map_err(|()| "invalid scheme")?;
+    request
+        .set_authority(Some(host))
+        .map_err(|()| "invalid host")?;
+    request
+        .set_path_with_query(Some(path))
+        .map_err(|()| "invalid request path")?;
 
-impl InFlight {
-    fn poll(&mut self) -> Poll {
-        if let Some(future) = &self.future {
-            match future.get() {
-                None => return Poll::Pending,
-                Some(Err(())) => return Poll::Failed("response already taken".into()),
-                Some(Ok(Err(code))) => return Poll::Failed(format!("{code:?}")),
-                Some(Ok(Ok(resp))) => {
-                    self.status = resp.status();
-                    let body = match resp.consume() {
-                        Ok(b) => b,
-                        Err(()) => return Poll::Failed("response body unavailable".into()),
-                    };
-                    match body.stream() {
-                        Ok(s) => self.stream = Some(s),
-                        Err(()) => return Poll::Failed("response stream unavailable".into()),
-                    }
-                    self.body = Some(body);
-                    self.response = Some(resp);
-                }
-            }
-            self.future = None;
+    let response = if let Some(writer) = writer {
+        let (sent, response) = join(writer, client::send(request)).await;
+        if !sent {
+            return Err("could not send request body".into());
         }
-        let Some(stream) = &self.stream else { return Poll::Done };
-        loop {
-            match stream.read(64 * 1024) {
-                Ok(bytes) if bytes.is_empty() => return Poll::Pending,
-                Ok(bytes) => {
-                    self.buf.extend_from_slice(&bytes);
-                    if self.buf.len() > 8 * 1024 * 1024 {
-                        return Poll::Failed("response too large".into());
-                    }
-                }
-                Err(StreamError::Closed) => return Poll::Done,
-                Err(StreamError::LastOperationFailed(e)) => return Poll::Failed(e.to_debug_string()),
-            }
+        response
+    } else {
+        client::send(request).await
+    }
+    .map_err(|_| "Discord HTTP request failed")?;
+    let status = response.get_status_code();
+    let (result, input) = wasip3::wit_future::new(|| Ok(()));
+    drop(result);
+    let (mut stream, trailers) = IncomingResponse::consume_body(response, input);
+    let mut body = Vec::new();
+    loop {
+        let (read, chunk) = stream.read(Vec::with_capacity(16 * 1024)).await;
+        body.extend(chunk);
+        if body.len() > 8 * 1024 * 1024 {
+            return Err("response too large".into());
+        }
+        match read {
+            StreamResult::Complete(_) => {}
+            StreamResult::Dropped => break,
+            StreamResult::Cancelled => return Err("Discord response cancelled".into()),
         }
     }
-
-    fn pollable(&self) -> Option<wasi::io::poll::Pollable> {
-        if let Some(f) = &self.future {
-            return Some(f.subscribe());
-        }
-        self.stream.as_ref().map(InputStream::subscribe)
-    }
+    trailers.await.map_err(|_| "Discord response body failed")?;
+    Ok(Response { status, body })
 }
 
 impl Http {
@@ -211,30 +241,20 @@ impl Http {
         }
         let mut waiting = VecDeque::new();
         while self.in_flight.len() < MAX_IN_FLIGHT {
-            let Some(mut req) = self.queue.pop_front() else { break };
+            let Some(mut req) = self.queue.pop_front() else {
+                break;
+            };
             if req.not_before.is_some_and(|t| t > now) {
                 waiting.push_back(req);
                 continue;
             }
             req.attempts += 1;
-            match start(&req) {
-                Ok(future) => self.in_flight.push(InFlight {
-                    stream: None,
-                    body: None,
-                    response: None,
-                    future: Some(future),
-                    status: 0,
-                    buf: Vec::new(),
-                    req,
-                }),
-                Err(e) => {
-                    tracing::warn!("Discord request {} {} could not start: {e}", method_name(req.method), req.path);
-                    if let Some(cb) = req.callback.take() {
-                        // run failure callbacks on the next pump, with the lock held by the caller
-                        self.failed.push((cb, Response { status: 0, body: e.into_bytes() }));
-                    }
-                }
-            }
+            let request = start(&req);
+            let (tx, result) = mpsc::channel();
+            wit_bindgen::spawn_local(async move {
+                let _ = tx.send(request.await);
+            });
+            self.in_flight.push(InFlight { result, req });
         }
         waiting.append(&mut self.queue);
         self.queue = waiting;
@@ -243,59 +263,83 @@ impl Http {
     /// Advances every request; returns finished callbacks for the caller to run with `&mut State`.
     pub fn pump(&mut self) -> Vec<(Callback, Response)> {
         self.start_queued();
-        let mut done = std::mem::take(&mut self.failed);
+        let mut done = Vec::new();
         let mut i = 0;
         while i < self.in_flight.len() {
-            match self.in_flight[i].poll() {
-                Poll::Pending => i += 1,
-                outcome => {
-                    let mut f = self.in_flight.swap_remove(i);
-                    let failure = if let Poll::Failed(e) = outcome { Some(e) } else { None };
-                    let status = if failure.is_some() { 0 } else { f.status };
-                    let body = std::mem::take(&mut f.buf);
-                    let mut req = std::mem::replace(&mut f.req, Request::new(Method::Get, ""));
-                    drop(f);
-                    if self.debug {
-                        tracing::info!("[debug] {} {} -> {status}", method_name(req.method), req.path);
-                    }
-                    if status == 429 && req.attempts < MAX_ATTEMPTS {
-                        let parsed: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-                        let secs = parsed.as_ref().and_then(|v| v["retry_after"].as_f64()).unwrap_or(1.0);
-                        let wait = Instant::now() + Duration::from_millis((secs * 1000.0) as u64 + 50);
-                        if parsed.as_ref().and_then(|v| v["global"].as_bool()).unwrap_or(false) {
-                            self.paused_until = Some(wait);
-                        }
-                        req.not_before = Some(wait);
-                        self.queue.push_front(req);
-                        continue;
-                    }
-                    if status >= 500 && req.attempts < MAX_ATTEMPTS {
-                        req.not_before = Some(Instant::now() + Duration::from_secs(u64::from(req.attempts) * 2));
-                        self.queue.push_back(req);
-                        continue;
-                    }
-                    if let Some(e) = &failure {
-                        tracing::warn!("Discord request {} {} failed: {e}", method_name(req.method), req.path);
-                    } else if !(200..300).contains(&status) {
-                        tracing::warn!(
-                            "Discord answered {status} to {} {}: {}",
-                            method_name(req.method),
-                            req.path,
-                            String::from_utf8_lossy(&body).chars().take(300).collect::<String>()
-                        );
-                    }
-                    if let Some(cb) = req.callback.take() {
-                        done.push((cb, Response { status, body }));
-                    }
+            let result = match self.in_flight[i].result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
                 }
+                Err(TryRecvError::Disconnected) => Err("Discord request task ended".into()),
+            };
+            let mut req = self.in_flight.swap_remove(i).req;
+            let (status, body, failure) = match result {
+                Ok(response) => (response.status, response.body, None),
+                Err(error) => (0, Vec::new(), Some(error)),
+            };
+            if self.debug {
+                tracing::info!(
+                    "[debug] {} {} -> {status}",
+                    method_name(req.method),
+                    req.log_path()
+                );
+            }
+            if status == 429 && req.attempts < MAX_ATTEMPTS {
+                let parsed: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+                let secs = parsed
+                    .as_ref()
+                    .and_then(|v| v["retry_after"].as_f64())
+                    .unwrap_or(1.0);
+                let wait = Instant::now() + Duration::from_millis((secs * 1000.0) as u64 + 50);
+                if parsed
+                    .as_ref()
+                    .and_then(|v| v["global"].as_bool())
+                    .unwrap_or(false)
+                {
+                    self.paused_until = Some(wait);
+                }
+                req.not_before = Some(wait);
+                self.queue.push_front(req);
+                continue;
+            }
+            if status >= 500 && req.attempts < MAX_ATTEMPTS {
+                req.not_before =
+                    Some(Instant::now() + Duration::from_secs(u64::from(req.attempts) * 2));
+                self.queue.push_back(req);
+                continue;
+            }
+            if let Some(e) = &failure {
+                tracing::warn!(
+                    "Discord request {} {} failed: {e}",
+                    method_name(req.method),
+                    req.log_path()
+                );
+            } else if !(200..300).contains(&status) {
+                tracing::warn!(
+                    "Discord answered {status} to {} {}: {}",
+                    method_name(req.method),
+                    req.log_path(),
+                    if req.contains_path_secret() {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(&body)
+                            .chars()
+                            .take(300)
+                            .collect::<String>()
+                    }
+                );
+            }
+            if let Some(cb) = req.callback.take() {
+                done.push((cb, Response { status, body }));
             }
         }
         self.start_queued();
         done
     }
 
-    /// Blocks until all requests finish or `timeout` passes (only used while the server shuts down).
-    pub fn wait_blocking(&mut self, timeout: Duration) -> Vec<(Callback, Response)> {
+    pub async fn wait_for_idle(&mut self, timeout: Duration) -> Vec<(Callback, Response)> {
         let deadline = Instant::now() + timeout;
         let mut all = Vec::new();
         loop {
@@ -304,12 +348,7 @@ impl Http {
                 break;
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            let timer = wasi::clocks::monotonic_clock::subscribe_duration(left.as_nanos().min(50_000_000) as u64);
-            let mut pollables: Vec<wasi::io::poll::Pollable> =
-                self.in_flight.iter().filter_map(InFlight::pollable).collect();
-            pollables.push(timer);
-            let refs: Vec<&wasi::io::poll::Pollable> = pollables.iter().collect();
-            let _ = wasi::io::poll::poll(&refs);
+            wait_for(left.as_nanos().min(50_000_000) as u64).await;
         }
         all
     }

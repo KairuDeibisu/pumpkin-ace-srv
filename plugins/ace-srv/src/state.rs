@@ -9,10 +9,13 @@ use crate::gateway::{self, Gateway, GwEvent};
 use crate::http::{Http, Response};
 use crate::linking::Links;
 use crate::text::Rich;
-use crate::{bridge, util};
+use crate::{bridge, discord, util};
 use pumpkin_plugin_api::Server;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 pub static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -25,6 +28,13 @@ pub enum Action {
     Tell(String, Rich),
     /// Run as the console.
     Console(String),
+    /// Run a Discord slash command only if its currently linked Minecraft account is a level 4 operator.
+    ConsoleIfLinkedOp {
+        command: String,
+        author_id: String,
+        reply: discord::InteractionReply,
+        who: String,
+    },
 }
 
 pub struct Role {
@@ -45,6 +55,11 @@ pub struct PendingCode {
     pub expires: Instant,
 }
 
+pub struct PendingConsole {
+    pub reply: discord::InteractionReply,
+    pub started: Instant,
+}
+
 pub enum Timer {
     DeleteMessage { channel: String, message: String },
 }
@@ -60,6 +75,50 @@ pub struct KnownPlayers {
     pub uuids: BTreeSet<String>,
 }
 
+const JOIN_ANNOUNCEMENT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub struct RecentLeaves {
+    expires_at: HashMap<String, Instant>,
+}
+
+impl RecentLeaves {
+    pub fn record(&mut self, uuid: String, now: Instant) {
+        self.expires_at.retain(|_, expires_at| *expires_at > now);
+        self.expires_at
+            .insert(uuid, now + JOIN_ANNOUNCEMENT_COOLDOWN);
+    }
+
+    pub fn suppress_join(&mut self, uuid: &str, now: Instant) -> bool {
+        self.expires_at
+            .remove(uuid)
+            .is_some_and(|expires_at| now < expires_at)
+    }
+}
+
+#[cfg(test)]
+mod recent_leave_tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_only_the_departed_players_rejoin_within_fifteen_minutes() {
+        let left_at = Instant::now();
+        let mut leaves = RecentLeaves::default();
+        assert!(!leaves.suppress_join("player", left_at));
+
+        leaves.record("player".into(), left_at);
+        let rejoined_at = left_at + Duration::from_secs(899);
+        assert!(!leaves.suppress_join("other-player", rejoined_at));
+        assert!(leaves.suppress_join("player", rejoined_at));
+
+        leaves.record("player".into(), rejoined_at);
+        assert!(leaves.suppress_join("player", rejoined_at + Duration::from_secs(1)));
+
+        leaves.record("player".into(), left_at + Duration::from_secs(1000));
+        assert!(!leaves.suppress_join("player", left_at + Duration::from_secs(1900)));
+    }
+}
+
 pub struct State {
     pub cfg: Config,
     pub msgs: Messages,
@@ -68,6 +127,7 @@ pub struct State {
     pub gw: Gateway,
     pub me: Option<SelfUser>,
     pub guild_id: Option<String>,
+    pub application_id: Option<String>,
     pub roles: HashMap<String, Role>,
     pub channel_names: HashMap<String, String>,
     /// lowercase display name or username → user id, learnt from messages, for @mentions from the game
@@ -78,6 +138,7 @@ pub struct State {
     pub links: Links,
     pub codes: HashMap<String, PendingCode>,
     pub online: Vec<OnlinePlayer>,
+    pub recent_leaves: RecentLeaves,
     pub max_players: u32,
     pub tps: f64,
     pub mspt: f64,
@@ -88,6 +149,7 @@ pub struct State {
     pub console_next_flush: Instant,
     pub timers: Vec<(Instant, Timer)>,
     pub actions: Vec<Action>,
+    pub pending_console: HashMap<String, PendingConsole>,
     pub started: Instant,
     pub presence_index: usize,
     pub next_presence: Instant,
@@ -97,6 +159,9 @@ pub struct State {
 
 impl State {
     pub fn new(data: String, cfg: Config, msgs: Messages) -> Self {
+        if let Err(error) = std::fs::create_dir_all(format!("{data}/console-replies")) {
+            tracing::warn!("Could not create console reply folder: {error}");
+        }
         let links = Links::load(&data);
         let known: KnownPlayers = util::read_json(&format!("{data}/players.json"));
         let mut http = Http::default();
@@ -112,6 +177,7 @@ impl State {
             gw,
             me: None,
             guild_id: None,
+            application_id: None,
             roles: HashMap::new(),
             channel_names: HashMap::new(),
             member_ids: HashMap::new(),
@@ -120,6 +186,7 @@ impl State {
             links,
             codes: HashMap::new(),
             online: Vec::new(),
+            recent_leaves: RecentLeaves::default(),
             max_players: 0,
             tps: 20.0,
             mspt: 0.0,
@@ -130,6 +197,7 @@ impl State {
             console_next_flush: now,
             timers: Vec::new(),
             actions: Vec::new(),
+            pending_console: HashMap::new(),
             started: now,
             presence_index: 0,
             next_presence: now + Duration::from_secs(5),
@@ -147,15 +215,23 @@ impl State {
     }
 
     pub fn bot_name(&self) -> String {
-        self.me.as_ref().map_or_else(|| "Ace SRV".into(), |m| m.name.clone())
+        self.me
+            .as_ref()
+            .map_or_else(|| "Ace SRV".into(), |m| m.name.clone())
     }
 
     pub fn bot_avatar(&self) -> String {
-        self.me.as_ref().map_or_else(String::new, |m| m.avatar_url.clone())
+        self.me
+            .as_ref()
+            .map_or_else(String::new, |m| m.avatar_url.clone())
     }
 
     pub fn avatar_for(&self, uuid: &str, name: &str, size: u32) -> String {
-        self.cfg.avatar_url.replace("{uuid}", uuid).replace("{username}", name).replace("{size}", &size.to_string())
+        self.cfg
+            .avatar_url
+            .replace("{uuid}", uuid)
+            .replace("{username}", name)
+            .replace("{size}", &size.to_string())
     }
 
     pub fn presence_payload(&self) -> serde_json::Value {
@@ -165,10 +241,13 @@ impl State {
         } else {
             statuses[self.presence_index % statuses.len()].clone()
         };
-        let line = util::fill(&line, &[
-            ("online", self.online.len().to_string()),
-            ("max", self.max_players.to_string()),
-        ]);
+        let line = util::fill(
+            &line,
+            &[
+                ("online", self.online.len().to_string()),
+                ("max", self.max_players.to_string()),
+            ],
+        );
         gateway::presence(&line, &self.cfg.presence.online_status)
     }
 
@@ -177,7 +256,10 @@ impl State {
         if self.cfg.console_channel().is_none() {
             return;
         }
-        let prefix = util::fill(&self.msgs.console.prefix, &[("time", util::time()), ("level", level.into())]);
+        let prefix = util::fill(
+            &self.msgs.console.prefix,
+            &[("time", util::time()), ("level", level.into())],
+        );
         self.console_buf.push(format!("{prefix}{line}"));
     }
 
@@ -227,6 +309,28 @@ impl State {
         let done = self.http.pump();
         self.run_callbacks(done);
 
+        let mut pending = std::mem::take(&mut self.pending_console);
+        for (id, request) in pending.drain() {
+            let path = self.path(&format!("console-replies/{id}.txt"));
+            if let Ok(output) = std::fs::read_to_string(&path) {
+                let _ = std::fs::remove_file(&path);
+                let output = util::strip_ansi(&output);
+                let reply = if output.trim().is_empty() {
+                    "Command completed with no output."
+                } else {
+                    output.trim()
+                };
+                request.reply.finish(self, reply);
+            } else if now.duration_since(request.started) >= Duration::from_secs(20) {
+                request.reply.finish(
+                    self,
+                    "The command ran, but its console output could not be captured.",
+                );
+            } else {
+                self.pending_console.insert(id, request);
+            }
+        }
+
         let presence = self.presence_payload();
         let token = self.token();
         for event in self.gw.tick(&token, &presence) {
@@ -238,22 +342,28 @@ impl State {
 
         // timers
         if !self.timers.is_empty() {
-            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers).into_iter().partition(|(at, _)| *at <= now);
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers)
+                .into_iter()
+                .partition(|(at, _)| *at <= now);
             self.timers = later;
             for (_, timer) in due {
                 match timer {
-                    Timer::DeleteMessage { channel, message } => crate::discord::delete_message(self, &channel, &message),
+                    Timer::DeleteMessage { channel, message } => {
+                        crate::discord::delete_message(self, &channel, &message)
+                    }
                 }
             }
         }
 
         if now >= self.console_next_flush {
-            self.console_next_flush = now + Duration::from_secs(self.cfg.console.refresh_seconds.max(1));
+            self.console_next_flush =
+                now + Duration::from_secs(self.cfg.console.refresh_seconds.max(1));
             self.flush_console();
         }
 
         if self.cfg.presence.enabled && self.gw.ready && now >= self.next_presence {
-            self.next_presence = now + Duration::from_secs(self.cfg.presence.rotate_minutes.max(1) * 60);
+            self.next_presence =
+                now + Duration::from_secs(self.cfg.presence.rotate_minutes.max(1) * 60);
             self.presence_index = self.presence_index.wrapping_add(1);
             let p = self.presence_payload();
             self.gw.update_presence(p);
@@ -280,10 +390,13 @@ impl State {
 
     pub fn delete_later(&mut self, channel: &str, message: &str, secs: u64) {
         if secs > 0 {
-            self.timers.push((Instant::now() + Duration::from_secs(secs), Timer::DeleteMessage {
-                channel: channel.into(),
-                message: message.into(),
-            }));
+            self.timers.push((
+                Instant::now() + Duration::from_secs(secs),
+                Timer::DeleteMessage {
+                    channel: channel.into(),
+                    message: message.into(),
+                },
+            ));
         }
     }
 }
@@ -294,9 +407,28 @@ pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     guard.as_mut().map(f)
 }
 
-/// Runs the queued host calls (call with the lock released).
-pub fn flush_actions(server: &Server) {
-    let (actions, to_console) = with(|s| (std::mem::take(&mut s.actions), s.cfg.chat.broadcast_to_console)).unwrap_or_default();
+static FLUSHING: AtomicBool = AtomicBool::new(false);
+
+struct FlushGuard;
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        FLUSHING.store(false, Ordering::Release);
+    }
+}
+
+/// Serializes async action batches so console capture markers cannot overlap.
+pub async fn flush_actions(server: &Server) {
+    if FLUSHING.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let _guard = FlushGuard;
+    let (actions, to_console) = with(|s| {
+        (
+            std::mem::take(&mut s.actions),
+            s.cfg.chat.broadcast_to_console,
+        )
+    })
+    .unwrap_or_default();
     for action in actions {
         match action {
             Action::Broadcast(rich) => {
@@ -315,7 +447,52 @@ pub fn flush_actions(server: &Server) {
                 }
             }
             Action::Console(command) => {
-                server.execute_command(&command, pumpkin_plugin_api::server::CommandSender::Console);
+                server
+                    .execute_command(command, pumpkin_plugin_api::server::CommandSender::Console)
+                    .await;
+            }
+            Action::ConsoleIfLinkedOp {
+                command,
+                author_id,
+                reply,
+                who,
+            } => {
+                let linked_uuid = with(|s| s.links.by_discord(&author_id))
+                    .flatten()
+                    .and_then(|link| pumpkin_plugin_api::uuid::parse(&link.uuid));
+                // Only level 4 operators in ops.json may use the Discord console.
+                let allowed = linked_uuid.is_some_and(|id| {
+                    server.get_op_manager().get_op(id).is_some_and(|op| {
+                        op.level == pumpkin_plugin_api::permission::PermissionLevel::Four
+                    })
+                });
+                if allowed {
+                    with(|s| {
+                        bridge::log_console_usage(s, &command, &who, &author_id);
+                    });
+                    let id = format!("{:016x}{:016x}", util::random_u64(), util::random_u64());
+                    with(|s| {
+                        s.pending_console.insert(
+                            id.clone(),
+                            PendingConsole {
+                                reply,
+                                started: Instant::now(),
+                            },
+                        );
+                    });
+                    tracing::info!("ACE_CONSOLE_BEGIN {id}");
+                    server
+                        .execute_command(
+                            command,
+                            pumpkin_plugin_api::server::CommandSender::Console,
+                        )
+                        .await;
+                    tracing::info!("ACE_CONSOLE_END {id}");
+                } else {
+                    with(|s| {
+                        reply.finish(s, "Only linked level 4 operators can use /console.");
+                    });
+                }
             }
         }
     }

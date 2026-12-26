@@ -4,7 +4,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn unix_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// (year, month, day, hour, minute, second) in UTC.
@@ -21,7 +24,14 @@ pub fn civil(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
 }
 
 pub fn date() -> String {
@@ -53,7 +63,10 @@ pub fn write_json<T: Serialize>(path: &str, value: &T) {
     match serde_json::to_string_pretty(value) {
         Ok(text) => {
             let tmp = format!("{path}.tmp");
-            if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+            if std::fs::write(&tmp, text)
+                .and_then(|()| std::fs::rename(&tmp, path))
+                .is_err()
+            {
                 tracing::warn!("Could not save {path}");
             }
         }
@@ -63,13 +76,17 @@ pub fn write_json<T: Serialize>(path: &str, value: &T) {
 
 pub fn append_line(path: &str, line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }
 
 pub fn random_u64() -> u64 {
-    wasi::random::random::get_random_u64()
+    wasip3::random::random::get_random_u64()
 }
 
 /// Percent-encodes everything outside the unreserved set (for emoji in reaction URLs).
@@ -119,5 +136,25 @@ pub fn strip_ansi(s: &str) -> String {
 
 /// Truncates to at most `max` characters (not bytes).
 pub fn truncate(s: &str, max: usize) -> String {
-    if max == 0 || s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect() }
+    if max == 0 || s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+// getrandom 0.3 is used by WebSocket masking and uses the host CSPRNG on WASIp3.
+#[cfg(all(target_arch = "wasm32", target_env = "p3"))]
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    let bytes = wasip3::random::random::get_random_bytes(len as u64);
+    if bytes.len() != len {
+        return Err(getrandom::Error::UNSUPPORTED);
+    }
+    // The getrandom backend contract guarantees that dest is writable for len bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, len) };
+    Ok(())
 }

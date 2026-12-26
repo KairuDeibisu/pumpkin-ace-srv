@@ -64,7 +64,7 @@ broadcast_to_console = true
 # Only relay Discord messages from members who linked their Minecraft account.
 require_linked = false
 block_bots = false
-block_webhooks = true
+block_webhooks = false
 blocked_ids = []
 blocked_roles = []
 blocked_roles_whitelist = false
@@ -86,7 +86,6 @@ Developer = "Dev"
 
 # Exact message in the chat channel → the bot's reply
 [chat.canned_responses]
-"!ip" = "play.example.com"
 "!site" = "https://example.com"
 
 [chat.console_command]

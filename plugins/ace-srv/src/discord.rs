@@ -3,7 +3,7 @@
 
 use crate::config::EventSpec;
 use crate::http::{Method, Request};
-use crate::state::State;
+use crate::state::{Action, State};
 use crate::util;
 use serde_json::{Value, json};
 
@@ -11,6 +11,79 @@ const API: &str = "/api/v10";
 
 fn bot(state: &State, method: Method, path: String) -> Request {
     Request::new(method, format!("{API}{path}")).auth(&state.token())
+}
+
+pub fn register_slash_commands(state: &mut State, application: &str, guild: &str) {
+    let path = format!("/applications/{application}/guilds/{guild}/commands");
+    let commands = [
+        json!({ "type": 1, "name": "ip", "description": "Show the Minecraft server address" }),
+        json!({ "type": 1, "name": "list", "description": "List the online Minecraft players" }),
+        json!({
+            "type": 1,
+            "name": "console",
+            "description": "Run a Minecraft console command (linked level 4 operators only)",
+            "options": [{
+                "type": 3,
+                "name": "command",
+                "description": "Minecraft console command to run",
+                "required": true
+            }]
+        }),
+    ];
+    for command in commands {
+        // POST updates our named commands without removing any other guild commands.
+        let request = bot(state, Method::Post, path.clone()).json(&command);
+        state.http.send(request);
+    }
+}
+
+#[derive(Clone)]
+pub struct InteractionReply {
+    pub application: String,
+    pub token: String,
+}
+
+impl InteractionReply {
+    fn callback(&self, id: &str) -> Request {
+        Request::new(
+            Method::Post,
+            format!("{API}/interactions/{id}/{}/callback", self.token),
+        )
+    }
+
+    fn message(content: &str) -> Value {
+        json!({ "content": util::truncate(content, 2000), "allowed_mentions": allowed_mentions(&[]) })
+    }
+
+    pub fn respond(&self, state: &mut State, id: &str, content: &str) {
+        let mut data = Self::message(content);
+        data["flags"] = json!(64);
+        state
+            .http
+            .send(self.callback(id).json(&json!({ "type": 4, "data": data })));
+    }
+
+    pub fn defer(&self, state: &mut State, id: &str, action: Action) {
+        let request = self
+            .callback(id)
+            .json(&json!({ "type": 5, "data": { "flags": 64 } }))
+            .then(move |state, response| {
+                if response.ok() {
+                    state.actions.push(action);
+                }
+            });
+        state.http.send(request);
+    }
+
+    pub fn finish(&self, state: &mut State, content: &str) {
+        let path = format!(
+            "{API}/webhooks/{}/{}/messages/@original",
+            self.application, self.token
+        );
+        state
+            .http
+            .send(Request::new(Method::Patch, path).json(&Self::message(content)));
+    }
 }
 
 /// Never ping @everyone/@here or roles from relayed text; users only when explicitly listed.
@@ -31,7 +104,12 @@ pub fn send_message_then(
 ) {
     let req = bot(state, Method::Post, format!("/channels/{channel}/messages"))
         .json(&body)
-        .then(move |s, resp| then(s, resp.json().and_then(|v| v["id"].as_str().map(String::from))));
+        .then(move |s, resp| {
+            then(
+                s,
+                resp.json().and_then(|v| v["id"].as_str().map(String::from)),
+            )
+        });
     state.http.send(req);
 }
 
@@ -53,29 +131,51 @@ pub fn reply(state: &mut State, channel: &str, message_id: &str, content: &str) 
 }
 
 pub fn delete_message(state: &mut State, channel: &str, message: &str) {
-    let req = bot(state, Method::Delete, format!("/channels/{channel}/messages/{message}"));
+    let req = bot(
+        state,
+        Method::Delete,
+        format!("/channels/{channel}/messages/{message}"),
+    );
     state.http.send(req);
 }
 
 pub fn react(state: &mut State, channel: &str, message: &str, emoji: &str) {
-    let req = bot(state, Method::Put, format!("/channels/{channel}/messages/{message}/reactions/{}/@me", util::url_encode(emoji)));
+    let req = bot(
+        state,
+        Method::Put,
+        format!(
+            "/channels/{channel}/messages/{message}/reactions/{}/@me",
+            util::url_encode(emoji)
+        ),
+    );
     state.http.send(req);
 }
 
 pub fn set_topic(state: &mut State, channel: &str, topic: &str) {
-    let req = bot(state, Method::Patch, format!("/channels/{channel}")).json(&json!({ "topic": util::truncate(topic, 1024) }));
+    let req = bot(state, Method::Patch, format!("/channels/{channel}"))
+        .json(&json!({ "topic": util::truncate(topic, 1024) }));
     state.http.send(req);
 }
 
 pub fn set_role(state: &mut State, user: &str, role_id: &str, add: bool) {
-    let Some(guild) = state.guild_id.clone() else { return };
+    let Some(guild) = state.guild_id.clone() else {
+        return;
+    };
     let method = if add { Method::Put } else { Method::Delete };
-    let req = bot(state, method, format!("/guilds/{guild}/members/{user}/roles/{role_id}"));
+    let req = bot(
+        state,
+        method,
+        format!("/guilds/{guild}/members/{user}/roles/{role_id}"),
+    );
     state.http.send(req);
 }
 
 pub fn role_id_by_name(state: &State, name: &str) -> Option<String> {
-    state.roles.iter().find(|(_, r)| r.name.eq_ignore_ascii_case(name)).map(|(id, _)| id.clone())
+    state
+        .roles
+        .iter()
+        .find(|(_, r)| r.name.eq_ignore_ascii_case(name))
+        .map(|(id, _)| id.clone())
 }
 
 /// Makes sure we have a webhook named "Ace SRV" in `channel` (needs Manage Webhooks), creating it if missing.
@@ -118,13 +218,21 @@ pub fn ensure_webhook(state: &mut State, channel: &str) {
 }
 
 /// Posts through the channel's webhook if there is one; returns false when the caller should fall back to the bot.
-pub fn webhook_send(state: &mut State, channel: &str, username: &str, avatar: &str, mut body: Value) -> bool {
+pub fn webhook_send(
+    state: &mut State,
+    channel: &str,
+    username: &str,
+    avatar: &str,
+    mut body: Value,
+) -> bool {
     let Some((id, token)) = state.webhooks.get(channel).cloned() else {
         ensure_webhook(state, channel);
         return false;
     };
     // Discord rejects webhook names containing "discord" and names over 80 characters
-    let mut name = util::truncate(username, 80).replace("discord", "dіscord").replace("Discord", "Dіscord");
+    let mut name = util::truncate(username, 80)
+        .replace("discord", "dіscord")
+        .replace("Discord", "Dіscord");
     if name.trim().is_empty() {
         name = "Player".into();
     }
@@ -172,7 +280,11 @@ pub fn event_body(spec: &EventSpec, vars: &[(&str, String)]) -> Option<Value> {
         }
         set_if(&mut embed, "title", util::truncate(&f(&e.title), 256));
         set_if(&mut embed, "url", f(&e.title_url));
-        set_if(&mut embed, "description", util::truncate(&f(&e.description), 4096));
+        set_if(
+            &mut embed,
+            "description",
+            util::truncate(&f(&e.description), 4096),
+        );
         let thumb = f(&e.thumbnail);
         if !thumb.trim().is_empty() {
             embed["thumbnail"] = json!({ "url": thumb });
@@ -190,7 +302,10 @@ pub fn event_body(spec: &EventSpec, vars: &[(&str, String)]) -> Option<Value> {
         if e.timestamp {
             embed["timestamp"] = Value::from(util::iso8601());
         }
-        if embed.as_object().is_some_and(|o| o.keys().any(|k| k != "color")) {
+        if embed
+            .as_object()
+            .is_some_and(|o| o.keys().any(|k| k != "color"))
+        {
             body["embeds"] = json!([embed]);
             has = true;
         }

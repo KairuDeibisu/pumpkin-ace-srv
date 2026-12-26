@@ -45,4 +45,4 @@ plugins/
 
 ## Targets
 
-Rust plugins target Pumpkin plugin API **v0.1** (`pumpkin-plugin-api`, pinned by git rev in the workspace).
+Rust plugins target Pumpkin plugin API **v0.2** (`pumpkin-plugin-api`, pinned by git rev in the workspace).

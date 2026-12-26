@@ -1,7 +1,7 @@
 # Porting DiscordSRV → Ace SRV
 
-Upstream: DiscordSRV (`DiscordSRV/DiscordSRV`, GPL-3.0, read at commit `da9e027`). Target: Pumpkin plugin API v0.1
-(`pumpkin-plugin-api` at `6361843`), `wasm32-wasip2`.
+Upstream: DiscordSRV (`DiscordSRV/DiscordSRV`, GPL-3.0, read at commit `da9e027`). Target: Pumpkin plugin API v0.2
+(`pumpkin-plugin-api` at `78a398a`), `wasm32-wasip2`.
 
 ## Architecture
 
