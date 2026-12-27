@@ -1,3 +1,7 @@
+## Ace SRV 0.1.6
+
+- `@name` in game chat no longer pings on Discord while that person is in the game
+
 ## Ace SRV 0.1.5
 
 - Advancements follow the game rule `show_advancement_messages`

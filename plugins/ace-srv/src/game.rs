@@ -98,7 +98,7 @@ fn on_chat(s: &mut State, name: &str, uuid: &str, message: &str) {
     tracing::info!("Ace SRV queued Minecraft chat for Discord");
 }
 
-/// `@name` → `<@id>` for Discord members we have seen or linked.
+/// `@name` → `<@id>` for Discord members we have seen or linked. Not for those in the game: they read it there.
 fn translate_mentions(s: &State, content: &str) -> (String, Vec<String>) {
     if !s.cfg.chat.translate_mentions || !content.contains('@') {
         return (content.to_string(), Vec::new());
@@ -125,6 +125,9 @@ fn translate_mentions(s: &State, content: &str) -> (String, Vec<String>) {
                     .map(|(id, _)| id.clone())
             });
             match id {
+                Some(id) if !clean.is_empty() && in_game(s, &id) => {
+                    format!("@{}{}", crate::bridge::escape_markdown(&clean), &name[clean.len()..])
+                }
                 Some(id) if !clean.is_empty() => {
                     ids.push(id.clone());
                     format!("<@{id}>{}", &name[clean.len()..])
@@ -136,6 +139,20 @@ fn translate_mentions(s: &State, content: &str) -> (String, Vec<String>) {
     ids.sort();
     ids.dedup();
     (words.join(" "), ids)
+}
+
+/// Whether a Discord member is online in the game, by linked account or by the same name.
+fn in_game(s: &State, id: &str) -> bool {
+    let linked = s.links.accounts.get(id).map(|link| link.uuid.as_str());
+    s.online.iter().any(|player| {
+        // Names of players without a Minecraft account start with a symbol, as in `+Odne_`.
+        let name = player
+            .name
+            .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_')
+            .to_lowercase();
+        linked == Some(player.uuid.as_str())
+            || s.member_ids.get(&name).is_some_and(|member| member == id)
+    })
 }
 
 fn announce(s: &mut State, spec: EventSpec, vars: Vec<(&str, String)>) {
@@ -398,6 +415,40 @@ mod tests {
         let body = serde_json::to_vec(&json!({ "id": "77" })).unwrap();
         request.callback.take().unwrap()(s, Response { status, body });
         (method.into(), request.path, line)
+    }
+
+    #[test]
+    fn players_in_the_game_are_not_pinged() {
+        let dir = std::env::temp_dir().join(format!("ace-srv-ping-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_string();
+        let (cfg, msgs) = crate::config::load_all(&dir).unwrap();
+        let mut s = State::new(dir.clone(), cfg, msgs);
+        for (name, id) in [("odne_", "1"), ("odne", "1"), ("ann", "2"), ("lee", "3")] {
+            s.member_ids.insert(name.into(), id.into());
+        }
+        s.links.accounts.insert(
+            "3".into(),
+            crate::linking::Link {
+                uuid: "u3".into(),
+                name: "LeeMC".into(),
+                discord_name: "lee".into(),
+            },
+        );
+        let say = |s: &State, text: &str| translate_mentions(s, text);
+        let ping = |text: &str, id: &str| (text.to_string(), vec![id.to_string()]);
+        assert_eq!(say(&s, "hi @Odne_!"), ping("hi <@1>!", "1"));
+        assert_eq!(say(&s, "@LeeMC"), ping("<@3>", "3"));
+
+        for (uuid, name) in [("u1", "+Odne_"), ("u3", "LeeMC")] {
+            s.online.push(OnlinePlayer { uuid: uuid.into(), name: name.into() });
+        }
+        let quiet = |text: &str| (text.to_string(), Vec::new());
+        assert_eq!(say(&s, "hi @Odne_!"), quiet("hi @Odne\\_!"));
+        assert_eq!(say(&s, "@odne"), quiet("@odne"));
+        assert_eq!(say(&s, "@LeeMC @lee"), quiet("@LeeMC @lee"));
+        assert_eq!(say(&s, "@lee @ann"), ping("@lee <@2>", "2"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
