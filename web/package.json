@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@m3e/web": "^2.11.3",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "lit": "^3.3.3",
     "marked": "^18.1.3"
   },
