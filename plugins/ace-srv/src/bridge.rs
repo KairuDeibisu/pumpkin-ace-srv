@@ -385,16 +385,22 @@ fn on_chat_message(s: &mut State, m: &Value, author_id: &str, channel: &str) {
             Err(e) => tracing::warn!("Invalid discord_filters regex {pattern:?}: {e}"),
         }
     }
-    let attachments: Vec<String> = m["attachments"]
+    let attachments: Vec<Media> = m["attachments"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|x| x["url"].as_str().map(String::from))
+                .map(|x| {
+                    let kind = x["content_type"].as_str().unwrap_or_default();
+                    let name = x["filename"].as_str().unwrap_or_default();
+                    Media::of_type(kind).or(Media::of_file(name)).unwrap_or(Media::File)
+                })
                 .collect()
         })
         .unwrap_or_default();
-    body = util::truncate(body.trim(), chat.truncate_length);
-    if body.is_empty() && attachments.is_empty() {
+    let (without_media, mut media) = take_media_links(&body);
+    media.extend(attachments);
+    body = util::truncate(without_media.trim(), chat.truncate_length);
+    if body.is_empty() && media.is_empty() {
         return;
     }
 
@@ -430,7 +436,16 @@ fn on_chat_message(s: &mut State, m: &Value, author_id: &str, channel: &str) {
 
     let reply = match m["referenced_message"]["author"].as_object() {
         Some(_) => {
-            let name = display_name(&m["referenced_message"]);
+            let answered = &m["referenced_message"];
+            let own = s.me.as_ref().is_some_and(|me| answered["author"]["id"] == me.id.as_str());
+            // Players speak through the bot, so its messages say who it was.
+            let name = own
+                .then(|| {
+                    let content = answered["content"].as_str().unwrap_or_default();
+                    relayed_player(&s.msgs.minecraft_to_discord.format, content)
+                })
+                .flatten()
+                .unwrap_or_else(|| display_name(answered));
             text::render(
                 &s.msgs.discord_to_minecraft.reply_format,
                 &[("name", TV::Plain(name))],
@@ -444,7 +459,9 @@ fn on_chat_message(s: &mut State, m: &Value, author_id: &str, channel: &str) {
     } else {
         Rich::plain_text(body.clone())
     };
-    for url in &attachments {
+    if !media.is_empty() {
+        let guild = m["guild_id"].as_str().unwrap_or("@me");
+        let link = format!("https://discord.com/channels/{guild}/{channel}/{message_id}");
         if !message.0.is_empty() {
             message.0.push(text::Seg {
                 text: " ".into(),
@@ -452,10 +469,11 @@ fn on_chat_message(s: &mut State, m: &Value, author_id: &str, channel: &str) {
             });
         }
         message.0.push(text::Seg {
-            text: url.clone(),
+            text: format!("[View {} on Discord]", Media::describe(&media)),
             style: text::Style {
+                color: Some(text::Color::Named(11)),
                 underlined: true,
-                link: Some(url.clone()),
+                link: Some(link),
                 ..text::Style::default()
             },
         });
@@ -590,15 +608,113 @@ pub fn player_list(s: &State) -> String {
     )
 }
 
+const ESCAPED: &str = "*_~`|>\\";
+
 pub fn escape_markdown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if "*_~`|>\\".contains(c) {
+        if ESCAPED.contains(c) {
             out.push('\\');
         }
         out.push(c);
     }
     out
+}
+
+/// Takes back what `escape_markdown` did.
+pub fn unescape_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(next) if c == '\\' && ESCAPED.contains(*next) => {
+                out.push(*next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The player whose chat the bot posted with `format`, or None if the message is something else.
+fn relayed_player(format: &str, content: &str) -> Option<String> {
+    let (before, after) = format
+        .split_once("%displayname%")
+        .or_else(|| format.split_once("%username%"))?;
+    let separator = after.split('%').next().filter(|s| !s.trim().is_empty())?;
+    let (name, _) = content.strip_prefix(before)?.split_once(separator)?;
+    let name = unescape_markdown(name);
+    let valid = (1..=32).contains(&name.chars().count())
+        && name.chars().all(|c| c.is_alphanumeric() || "_+.-* ".contains(c));
+    valid.then_some(name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Media {
+    Image,
+    Video,
+    File,
+}
+
+impl Media {
+    fn of_type(content_type: &str) -> Option<Self> {
+        match content_type.split('/').next()? {
+            "image" => Some(Self::Image),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    fn of_file(name: &str) -> Option<Self> {
+        match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" => Some(Self::Image),
+            "mp4" | "webm" | "mov" | "mkv" | "m4v" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    /// A web address that is a picture or video itself, or from Discord's GIF picker.
+    fn of_url(url: &str) -> Option<Self> {
+        let address = url.split_once("://")?.1.split(['?', '#']).next()?;
+        let (host, path) = address.split_once('/')?;
+        let host = host.to_ascii_lowercase();
+        if ["tenor.com", "giphy.com", "klipy.com"]
+            .iter()
+            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        {
+            return Some(Self::Image);
+        }
+        Self::of_file(path)
+    }
+
+    fn describe(media: &[Self]) -> String {
+        let (one, many) = match media[0] {
+            first if media.iter().any(|m| *m != first) => ("file", "files"),
+            Self::Image => ("image", "images"),
+            Self::Video => ("video", "videos"),
+            Self::File => ("file", "files"),
+        };
+        match media.len() {
+            1 => one.into(),
+            n => format!("{n} {many}"),
+        }
+    }
+}
+
+/// The text without links to pictures and videos, and what those were.
+fn take_media_links(body: &str) -> (String, Vec<Media>) {
+    let mut media = Vec::new();
+    let link = Regex::new(r"<?(https?://[^\s<>]+)>?").expect("the pattern is valid");
+    let text = link.replace_all(body, |found: &regex::Captures| match Media::of_url(&found[1]) {
+        Some(kind) => {
+            media.push(kind);
+            String::new()
+        }
+        None => found[0].to_string(),
+    });
+    let text = text.into_owned();
+    (text, media)
 }
 
 fn run_console(s: &mut State, command: &str, who: &str, who_id: &str) {
@@ -790,5 +906,42 @@ pub fn update_topics(s: &mut State, shutdown: bool) {
         if !topic.trim().is_empty() {
             discord::set_topic(s, &ch, &topic);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_player_behind_a_relayed_message() {
+        let format = "**%displayname%** » %message%";
+        for name in ["+Odne_", "JustATempest", "_a__b_", ".Bed rock1"] {
+            let content = format!("**{}** » hi ** » there", escape_markdown(name));
+            assert_eq!(relayed_player(format, &content).as_deref(), Some(name));
+        }
+        for other in ["", "hello", "**Online players (1/20):**\nBob", ":white_check_mark: **Server has started**"] {
+            assert_eq!(relayed_player(format, other), None);
+        }
+        assert_eq!(relayed_player("%message%", "Bob » hi"), None);
+    }
+
+    #[test]
+    fn unescapes_what_it_escaped() {
+        for text in ["+Odne_", r"a\_b", r"\\", "*~`|>", "plain"] {
+            assert_eq!(unescape_markdown(&escape_markdown(text)), text);
+        }
+    }
+
+    #[test]
+    fn only_media_links_are_taken_out() {
+        let (text, media) = take_media_links(
+            "look https://cdn.discordapp.com/a/b.PNG?ex=1&is=2 and <https://x.org/v.mp4> https://tenor.com/view/cat-1 https://youtu.be/abc https://x.org/png",
+        );
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>().join(" "), "look and https://youtu.be/abc https://x.org/png");
+        assert_eq!(media, [Media::Image, Media::Video, Media::Image]);
+        assert_eq!(Media::describe(&media), "3 files");
+        assert_eq!(Media::describe(&[Media::Image]), "image");
+        assert_eq!(Media::describe(&[Media::Video, Media::Video]), "2 videos");
     }
 }

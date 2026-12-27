@@ -2,7 +2,7 @@
 //! (DiscordSRV: DiscordUtil, WebhookUtil and the JDA REST layer.)
 
 use crate::config::EventSpec;
-use crate::http::{Method, Request};
+use crate::http::{Method, Request, Response};
 use crate::state::{Action, State};
 use crate::util;
 use serde_json::{Value, json};
@@ -110,6 +110,22 @@ pub fn send_message_then(
                 resp.json().and_then(|v| v["id"].as_str().map(String::from)),
             )
         });
+    state.http.send(req);
+}
+
+/// Edits `message`, or posts a new one without it.
+pub fn send_or_edit(
+    state: &mut State,
+    channel: &str,
+    message: Option<&str>,
+    body: Value,
+    then: impl FnOnce(&mut State, Response) + Send + 'static,
+) {
+    let (method, path) = match message {
+        Some(id) => (Method::Patch, format!("/channels/{channel}/messages/{id}")),
+        None => (Method::Post, format!("/channels/{channel}/messages")),
+    };
+    let req = bot(state, method, path).json(&body).then(then);
     state.http.send(req);
 }
 
@@ -255,9 +271,28 @@ fn set_if(obj: &mut Value, key: &str, value: String) {
     }
 }
 
+/// Adds "x2", "x3" and so on to the line that says what happened.
+pub fn add_count(spec: &mut EventSpec, count: u32) {
+    if count < 2 {
+        return;
+    }
+    let line = if spec.embed.enabled && !spec.embed.author_name.trim().is_empty() {
+        &mut spec.embed.author_name
+    } else {
+        &mut spec.content
+    };
+    line.push_str(&format!(" x{count}"));
+}
+
 /// Builds the message body for an announcement, or None if it would be empty.
 pub fn event_body(spec: &EventSpec, vars: &[(&str, String)]) -> Option<Value> {
     let f = |s: &str| util::fill(s, vars);
+    // Discord shows markdown as typed in an embed's author and footer, so nothing is escaped there.
+    let raw: Vec<(&str, String)> = vars
+        .iter()
+        .map(|(k, v)| (*k, crate::bridge::unescape_markdown(v)))
+        .collect();
+    let plain = |s: &str| util::fill(s, &raw);
     let mut body = json!({ "allowed_mentions": allowed_mentions(&[]) });
     let content = f(&spec.content);
     let mut has = false;
@@ -271,7 +306,7 @@ pub fn event_body(spec: &EventSpec, vars: &[(&str, String)]) -> Option<Value> {
         if let Some(c) = hex_color(&e.color) {
             embed["color"] = Value::from(c);
         }
-        let author_name = f(&e.author_name);
+        let author_name = plain(&e.author_name);
         if !author_name.trim().is_empty() {
             let mut author = json!({ "name": util::truncate(&author_name, 256) });
             set_if(&mut author, "icon_url", f(&e.author_image));
@@ -293,7 +328,7 @@ pub fn event_body(spec: &EventSpec, vars: &[(&str, String)]) -> Option<Value> {
         if !image.trim().is_empty() {
             embed["image"] = json!({ "url": image });
         }
-        let footer = f(&e.footer_text);
+        let footer = plain(&e.footer_text);
         if !footer.trim().is_empty() {
             let mut foot = json!({ "text": util::truncate(&footer, 2048) });
             set_if(&mut foot, "icon_url", f(&e.footer_icon));
@@ -311,4 +346,22 @@ pub fn event_body(spec: &EventSpec, vars: &[(&str, String)]) -> Option<Value> {
         }
     }
     has.then_some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_escaped_only_where_discord_reads_markdown() {
+        let msgs: crate::config::Messages = toml::from_str(crate::config::DEFAULT_MESSAGES).unwrap();
+        let mut spec = msgs.leave;
+        spec.content = "%username%".into();
+        add_count(&mut spec, 1);
+        add_count(&mut spec, 3);
+        let vars = [("username", crate::bridge::escape_markdown("+Odne_"))];
+        let body = event_body(&spec, &vars).unwrap();
+        assert_eq!(body["content"], "+Odne\\_");
+        assert_eq!(body["embeds"][0]["author"]["name"], "+Odne_ left the server x3");
+    }
 }

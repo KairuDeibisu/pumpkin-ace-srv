@@ -1,3 +1,11 @@
+## Ace SRV 0.1.5
+
+- Advancements follow the game rule `show_advancement_messages`
+- Joins and leaves are always announced. Repeats within 30 minutes edit the player's last message to x2, x3 and so on
+- Names in announcements no longer show the escape character, as in `Odne\_`
+- A reply to a player's chat shows that player's name in game, not the bot's
+- Pictures, videos and files show as one link to the Discord message
+
 ## Ace SRV 0.1.0
 
 First port of DiscordSRV to Pumpkin.

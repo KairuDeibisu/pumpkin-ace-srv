@@ -4,14 +4,14 @@
 
 use crate::config::EventSpec;
 use crate::discord;
-use crate::state::{self, OnlinePlayer, State};
+use crate::state::{self, OnlinePlayer, Presence, RepeatKey, State};
 use crate::text;
 use crate::util;
 use pumpkin_plugin_api::events::{
     EventPriority, EventRef, PlayerAdvancementDoneEvent, PlayerChatEvent, PlayerDeathEvent,
     PlayerJoinEvent, PlayerLeaveEvent, ServerCommandEvent, ServerLoadEvent,
 };
-use pumpkin_plugin_api::{Context, EventHandler, Server};
+use pumpkin_plugin_api::{Context, EventHandler, GameRule, Server};
 use regex::Regex;
 use std::time::Instant;
 
@@ -158,6 +158,77 @@ fn announce(s: &mut State, spec: EventSpec, vars: Vec<(&str, String)>) {
     discord::send_message(s, &channel, body);
 }
 
+/// A join or leave. Within half an hour the player's last message is edited to "x2", "x3" and so on.
+fn announce_presence(s: &mut State, kind: Presence, name: &str, uuid: &str) {
+    let spec = presence_spec(s, kind);
+    if !spec.enabled {
+        return;
+    }
+    if spec.webhook.enabled {
+        // Another sender, which only its webhook can edit.
+        let vars = player_vars(s, name, uuid);
+        announce(s, spec, vars);
+        return;
+    }
+    let Some(channel) = s.cfg.channel("global") else {
+        return;
+    };
+    let key = (uuid.to_string(), kind);
+    s.repeats.record(key.clone(), &channel, Instant::now());
+    send_repeat(s, key, name.to_string());
+}
+
+fn presence_spec(s: &State, kind: Presence) -> EventSpec {
+    match kind {
+        Presence::Join => s.msgs.join.clone(),
+        Presence::Leave => s.msgs.leave.clone(),
+    }
+}
+
+/// Posts or edits the message until it shows the current count, one request at a time so an older count never wins.
+fn send_repeat(s: &mut State, key: RepeatKey, name: String) {
+    let mut spec = presence_spec(s, key.1);
+    let vars = player_vars(s, &name, &key.0);
+    let Some(repeat) = s.repeats.get(&key) else {
+        return;
+    };
+    if repeat.busy || repeat.sent == repeat.count {
+        return;
+    }
+    discord::add_count(&mut spec, repeat.count);
+    let Some(body) = discord::event_body(&spec, &vars) else {
+        return;
+    };
+    repeat.busy = true;
+    repeat.sent = repeat.count;
+    let serial = repeat.serial;
+    let channel = repeat.channel.clone();
+    let message = repeat.message.clone();
+    let edited = message.is_some();
+    discord::send_or_edit(s, &channel, message.as_deref(), body, move |s, response| {
+        let Some(repeat) = s.repeats.get(&key).filter(|r| r.serial == serial) else {
+            return;
+        };
+        repeat.busy = false;
+        if response.ok() {
+            if !edited {
+                repeat.message = response
+                    .json()
+                    .and_then(|v| v["id"].as_str().map(String::from));
+            }
+        } else if edited && response.status == 404 {
+            // Someone deleted it: say it again in a new one.
+            repeat.message = None;
+            repeat.sent = 0;
+        }
+        if repeat.message.is_none() && repeat.sent != 0 {
+            s.repeats.remove(&key);
+            return;
+        }
+        send_repeat(s, key, name);
+    });
+}
+
 fn player_vars(s: &State, name: &str, uuid: &str) -> Vec<(&'static str, String)> {
     vec![
         ("username", crate::bridge::escape_markdown(name)),
@@ -187,17 +258,14 @@ impl EventHandler<PlayerJoinEvent> for Join {
             });
             let first = s.known.uuids.insert(uuid.clone());
             s.known_dirty |= first;
-            if s.recent_leaves.suppress_join(&uuid, Instant::now()) {
-                return;
-            }
             s.console_line("INFO", &format!("{name} joined the game"));
-            let spec = if first {
-                s.msgs.first_join.clone()
+            if first {
+                let spec = s.msgs.first_join.clone();
+                let vars = player_vars(s, &name, &uuid);
+                announce(s, spec, vars);
             } else {
-                s.msgs.join.clone()
-            };
-            let vars = player_vars(s, &name, &uuid);
-            announce(s, spec, vars);
+                announce_presence(s, Presence::Join, &name, &uuid);
+            }
         });
         state::flush_actions(&server).await;
     }
@@ -212,10 +280,7 @@ impl EventHandler<PlayerLeaveEvent> for Leave {
         state::with(|s| {
             s.online.retain(|p| p.uuid != uuid);
             s.console_line("INFO", &format!("{name} left the game"));
-            let spec = s.msgs.leave.clone();
-            let vars = player_vars(s, &name, &uuid);
-            s.recent_leaves.record(uuid, Instant::now());
-            announce(s, spec, vars);
+            announce_presence(s, Presence::Leave, &name, &uuid);
         });
         state::flush_actions(&server).await;
     }
@@ -248,6 +313,10 @@ struct Advancement;
 impl EventHandler<PlayerAdvancementDoneEvent> for Advancement {
     async fn handle(&self, server: Server, event: EventRef<'_, PlayerAdvancementDoneEvent>) {
         let Ok(event) = event.get() else { return };
+        let world = event.player.get_world();
+        if world.get_game_rule_bool(GameRule::ShowAdvancementMessages) != Some(true) {
+            return;
+        }
         // recipe unlocks and hidden advancements have no display or are not announced in chat; skip those like vanilla
         let title = server
             .get_advancement(&event.advancement_id)
@@ -309,5 +378,62 @@ impl EventHandler<ServerCommandEvent> for ConsoleCommand {
                 &format!("Console issued server command: /{command}"),
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{Method, Response};
+    use serde_json::{Value, json};
+
+    /// The one request that is waiting, as method, path and embed line, answered with `status`.
+    fn answer(s: &mut State, status: u16) -> (String, String, String) {
+        let mut waiting = s.http.take_waiting();
+        assert_eq!(waiting.len(), 1);
+        let mut request = waiting.remove(0);
+        let body: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        let line = body["embeds"][0]["author"]["name"].as_str().unwrap().to_string();
+        let method = if matches!(request.method, Method::Patch) { "PATCH" } else { "POST" };
+        let body = serde_json::to_vec(&json!({ "id": "77" })).unwrap();
+        request.callback.take().unwrap()(s, Response { status, body });
+        (method.into(), request.path, line)
+    }
+
+    #[test]
+    fn repeated_leaves_edit_one_message() {
+        let dir = std::env::temp_dir().join(format!("ace-srv-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_string();
+        let (mut cfg, msgs) = crate::config::load_all(&dir).unwrap();
+        cfg.channels.insert("global".into(), "123".into());
+        let mut s = State::new(dir.clone(), cfg, msgs);
+        let leave = |s: &mut State| announce_presence(s, Presence::Leave, "+Odne_", "u");
+        let new = "/api/v10/channels/123/messages".to_string();
+        let edit = format!("{new}/77");
+        let line = |suffix: &str| format!("+Odne_ left the server{suffix}");
+
+        // Two more while the first is still on its way: one edit, straight to x3.
+        leave(&mut s);
+        leave(&mut s);
+        leave(&mut s);
+        assert_eq!(answer(&mut s, 200), ("POST".into(), new.clone(), line("")));
+        assert_eq!(answer(&mut s, 200), ("PATCH".into(), edit.clone(), line(" x3")));
+        assert!(s.http.take_waiting().is_empty());
+
+        // The message was deleted: the count goes on in a new one.
+        leave(&mut s);
+        assert_eq!(answer(&mut s, 404), ("PATCH".into(), edit.clone(), line(" x4")));
+        assert_eq!(answer(&mut s, 200), ("POST".into(), new.clone(), line(" x4")));
+        leave(&mut s);
+        assert_eq!(answer(&mut s, 200), ("PATCH".into(), edit, line(" x5")));
+
+        // A join is a message of its own, and one that could not be posted is forgotten.
+        announce_presence(&mut s, Presence::Join, "+Odne_", "u");
+        let joined = "+Odne_ joined the server".to_string();
+        assert_eq!(answer(&mut s, 403), ("POST".into(), new.clone(), joined.clone()));
+        announce_presence(&mut s, Presence::Join, "+Odne_", "u");
+        assert_eq!(answer(&mut s, 200), ("POST".into(), new, joined));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

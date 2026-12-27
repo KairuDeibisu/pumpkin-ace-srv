@@ -75,47 +75,94 @@ pub struct KnownPlayers {
     pub uuids: BTreeSet<String>,
 }
 
-const JOIN_ANNOUNCEMENT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// How long a join or leave message counts repeats before the next one gets a new message.
+const REPEAT_WINDOW: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Default)]
-pub struct RecentLeaves {
-    expires_at: HashMap<String, Instant>,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Presence {
+    Join,
+    Leave,
 }
 
-impl RecentLeaves {
-    pub fn record(&mut self, uuid: String, now: Instant) {
-        self.expires_at.retain(|_, expires_at| *expires_at > now);
-        self.expires_at
-            .insert(uuid, now + JOIN_ANNOUNCEMENT_COOLDOWN);
+pub type RepeatKey = (String, Presence);
+
+/// One join or leave message in Discord and how often it happened.
+pub struct Repeat {
+    pub serial: u64,
+    pub count: u32,
+    pub channel: String,
+    /// Known once Discord has answered.
+    pub message: Option<String>,
+    /// The count Discord was last told, or is being told right now.
+    pub sent: u32,
+    pub busy: bool,
+    started: Instant,
+}
+
+#[derive(Default)]
+pub struct Repeats {
+    entries: HashMap<RepeatKey, Repeat>,
+    serial: u64,
+}
+
+impl Repeats {
+    /// Counts one more, in a new message when the last one is too old.
+    pub fn record(&mut self, key: RepeatKey, channel: &str, now: Instant) {
+        self.entries
+            .retain(|_, r| now.saturating_duration_since(r.started) < REPEAT_WINDOW);
+        if let Some(repeat) = self.entries.get_mut(&key) {
+            repeat.count += 1;
+            return;
+        }
+        self.serial += 1;
+        self.entries.insert(
+            key,
+            Repeat {
+                serial: self.serial,
+                count: 1,
+                channel: channel.to_string(),
+                message: None,
+                sent: 0,
+                busy: false,
+                started: now,
+            },
+        );
     }
 
-    pub fn suppress_join(&mut self, uuid: &str, now: Instant) -> bool {
-        self.expires_at
-            .remove(uuid)
-            .is_some_and(|expires_at| now < expires_at)
+    pub fn get(&mut self, key: &RepeatKey) -> Option<&mut Repeat> {
+        self.entries.get_mut(key)
+    }
+
+    pub fn remove(&mut self, key: &RepeatKey) {
+        self.entries.remove(key);
     }
 }
 
 #[cfg(test)]
-mod recent_leave_tests {
+mod repeat_tests {
     use super::*;
 
     #[test]
-    fn suppresses_only_the_departed_players_rejoin_within_fifteen_minutes() {
-        let left_at = Instant::now();
-        let mut leaves = RecentLeaves::default();
-        assert!(!leaves.suppress_join("player", left_at));
+    fn counts_per_player_and_kind_for_thirty_minutes() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let join = ("a".to_string(), Presence::Join);
+        let leave = ("a".to_string(), Presence::Leave);
+        let other = ("b".to_string(), Presence::Join);
+        let mut repeats = Repeats::default();
+        repeats.record(join.clone(), "1", start);
+        repeats.record(leave.clone(), "1", after(10));
+        repeats.record(other.clone(), "1", after(20));
+        repeats.record(join.clone(), "1", after(1799));
+        assert_eq!(repeats.get(&join).unwrap().count, 2);
+        assert_eq!(repeats.get(&leave).unwrap().count, 1);
+        assert_eq!(repeats.get(&other).unwrap().count, 1);
 
-        leaves.record("player".into(), left_at);
-        let rejoined_at = left_at + Duration::from_secs(899);
-        assert!(!leaves.suppress_join("other-player", rejoined_at));
-        assert!(leaves.suppress_join("player", rejoined_at));
-
-        leaves.record("player".into(), rejoined_at);
-        assert!(leaves.suppress_join("player", rejoined_at + Duration::from_secs(1)));
-
-        leaves.record("player".into(), left_at + Duration::from_secs(1000));
-        assert!(!leaves.suppress_join("player", left_at + Duration::from_secs(1900)));
+        let old = repeats.get(&join).unwrap().serial;
+        repeats.record(join.clone(), "1", after(1800));
+        let new = repeats.get(&join).unwrap();
+        assert_eq!(new.count, 1);
+        assert_ne!(new.serial, old);
     }
 }
 
@@ -138,7 +185,7 @@ pub struct State {
     pub links: Links,
     pub codes: HashMap<String, PendingCode>,
     pub online: Vec<OnlinePlayer>,
-    pub recent_leaves: RecentLeaves,
+    pub repeats: Repeats,
     pub max_players: u32,
     pub tps: f64,
     pub mspt: f64,
@@ -186,7 +233,7 @@ impl State {
             links,
             codes: HashMap::new(),
             online: Vec::new(),
-            recent_leaves: RecentLeaves::default(),
+            repeats: Repeats::default(),
             max_players: 0,
             tps: 20.0,
             mspt: 0.0,

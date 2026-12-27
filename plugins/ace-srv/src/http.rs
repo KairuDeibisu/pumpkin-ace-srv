@@ -230,6 +230,11 @@ impl Http {
         self.queue.push_back(req);
     }
 
+    #[cfg(test)]
+    pub fn take_waiting(&mut self) -> Vec<Request> {
+        self.queue.drain(..).collect()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.queue.is_empty() && self.in_flight.is_empty()
     }
