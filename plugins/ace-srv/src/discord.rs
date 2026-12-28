@@ -3,9 +3,10 @@
 
 use crate::config::EventSpec;
 use crate::http::{Method, Request, Response};
-use crate::state::{Action, State};
+use crate::state::{Action, Picture, State};
 use crate::util;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 const API: &str = "/api/v10";
 
@@ -233,13 +234,62 @@ pub fn ensure_webhook(state: &mut State, channel: &str) {
     state.http.send(req);
 }
 
+const PICTURE_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// The picture a member shows in `guild`: the one for that server, or their usual one. None if they have not set one.
+fn picture_url(guild: Option<&str>, id: &str, member: &Value, user: &Value) -> Option<String> {
+    const CDN: &str = "https://cdn.discordapp.com";
+    if let (Some(guild), Some(hash)) = (guild, member["avatar"].as_str()) {
+        return Some(format!("{CDN}/guilds/{guild}/users/{id}/avatars/{hash}.png?size=128"));
+    }
+    let hash = user["avatar"].as_str()?;
+    Some(format!("{CDN}/avatars/{id}/{hash}.png?size=128"))
+}
+
+/// Remembers the picture of a linked account.
+pub fn learn_picture(state: &mut State, id: &str, member: &Value, user: &Value) {
+    if state.links.accounts.contains_key(id) {
+        let url = picture_url(state.guild_id.as_deref(), id, member, user);
+        state.pictures.insert(id.into(), Picture { url, checked: Instant::now() });
+    }
+}
+
+/// Asks Discord for the picture of a linked player, unless that was done a moment ago.
+pub fn refresh_picture(state: &mut State, uuid: &str) {
+    let Some((id, _)) = state.links.by_uuid(uuid) else {
+        return;
+    };
+    let Some(guild) = state.guild_id.clone().filter(|_| state.cfg.chat.webhook_delivery) else {
+        return;
+    };
+    if state.pictures.get(&id).is_some_and(|p| p.checked.elapsed() < PICTURE_AGE) {
+        return;
+    }
+    // Until the answer is here the last known picture is used, and nothing asks again.
+    let url = state.pictures.remove(&id).and_then(|p| p.url);
+    state.pictures.insert(id.clone(), Picture { url, checked: Instant::now() });
+    let req = bot(state, Method::Get, format!("/guilds/{guild}/members/{id}")).then(move |s, resp| {
+        if resp.ok() {
+            if let Some(member) = resp.json() {
+                learn_picture(s, &id, &member, &member["user"]);
+            }
+        } else if resp.status == 404 {
+            // No longer in the Discord server.
+            learn_picture(s, &id, &Value::Null, &Value::Null);
+        }
+    });
+    state.http.send(req);
+}
+
 /// Posts through the channel's webhook if there is one; returns false when the caller should fall back to the bot.
+/// The bot posts `fallback` if Discord refuses the webhook message, for example because the webhook was deleted.
 pub fn webhook_send(
     state: &mut State,
     channel: &str,
     username: &str,
     avatar: &str,
     mut body: Value,
+    fallback: Value,
 ) -> bool {
     let Some((id, token)) = state.webhooks.get(channel).cloned() else {
         ensure_webhook(state, channel);
@@ -256,7 +306,17 @@ pub fn webhook_send(
     if !avatar.is_empty() {
         body["avatar_url"] = Value::from(avatar);
     }
-    let req = Request::new(Method::Post, format!("{API}/webhooks/{id}/{token}")).json(&body);
+    let ch = channel.to_string();
+    let req = Request::new(Method::Post, format!("{API}/webhooks/{id}/{token}"))
+        .json(&body)
+        .then(move |s, resp| {
+            if matches!(resp.status, 401 | 404) && s.webhooks.get(&ch).is_some_and(|(ours, _)| *ours == id) {
+                s.webhooks.remove(&ch);
+            }
+            if (400..500).contains(&resp.status) && resp.status != 429 {
+                send_message(s, &ch, fallback);
+            }
+        });
     state.http.send(req);
     true
 }

@@ -1,3 +1,8 @@
+## Ace SRV 0.1.7
+
+- Webhook chat shows the linked Discord profile picture. Players without one show their Minecraft head
+- If the chat webhook is deleted, the bot posts the message and the webhook is made again
+
 ## Ace SRV 0.1.6
 
 - `@name` in game chat no longer pings on Discord while that person is in the game

@@ -73,6 +73,10 @@ fn on_chat(s: &mut State, name: &str, uuid: &str, message: &str) {
         ("time", util::time()),
     ];
     let m2d = s.msgs.minecraft_to_discord.clone();
+    let by_bot = serde_json::json!({
+        "content": util::truncate(&util::fill(&m2d.format, &vars), 2000),
+        "allowed_mentions": discord::allowed_mentions(&mentioned),
+    });
     if s.cfg.chat.webhook_delivery {
         let username = util::fill(
             &m2d.webhook_username,
@@ -85,16 +89,13 @@ fn on_chat(s: &mut State, name: &str, uuid: &str, message: &str) {
             "content": util::truncate(&util::fill(&m2d.webhook_content, &vars), 2000),
             "allowed_mentions": discord::allowed_mentions(&mentioned),
         });
-        let avatar = s.avatar_for(uuid, name, 128);
-        if discord::webhook_send(s, &channel, &username, &avatar, body) {
+        discord::refresh_picture(s, uuid);
+        let avatar = s.chat_avatar(uuid, name);
+        if discord::webhook_send(s, &channel, &username, &avatar, body, by_bot.clone()) {
             return;
         }
     }
-    let body = serde_json::json!({
-        "content": util::truncate(&util::fill(&m2d.format, &vars), 2000),
-        "allowed_mentions": discord::allowed_mentions(&mentioned),
-    });
-    discord::send_message(s, &channel, body);
+    discord::send_message(s, &channel, by_bot);
     tracing::info!("Ace SRV queued Minecraft chat for Discord");
 }
 
@@ -168,7 +169,7 @@ fn announce(s: &mut State, spec: EventSpec, vars: Vec<(&str, String)>) {
     if spec.webhook.enabled {
         let name = util::fill(&spec.webhook.name, &vars);
         let avatar = util::fill(&spec.webhook.avatar_url, &vars);
-        if discord::webhook_send(s, &channel, &name, &avatar, body.clone()) {
+        if discord::webhook_send(s, &channel, &name, &avatar, body.clone(), body.clone()) {
             return;
         }
     }
@@ -273,6 +274,7 @@ impl EventHandler<PlayerJoinEvent> for Join {
                 uuid: uuid.clone(),
                 name: name.clone(),
             });
+            discord::refresh_picture(s, &uuid);
             let first = s.known.uuids.insert(uuid.clone());
             s.known_dirty |= first;
             s.console_line("INFO", &format!("{name} joined the game"));
@@ -448,6 +450,74 @@ mod tests {
         assert_eq!(say(&s, "@odne"), quiet("@odne"));
         assert_eq!(say(&s, "@LeeMC @lee"), quiet("@LeeMC @lee"));
         assert_eq!(say(&s, "@lee @ann"), ping("@lee <@2>", "2"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_shows_the_linked_picture_or_the_head() {
+        let dir = std::env::temp_dir().join(format!("ace-srv-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_string();
+        let (mut cfg, msgs) = crate::config::load_all(&dir).unwrap();
+        cfg.channels.insert("global".into(), "123".into());
+        cfg.chat.webhook_delivery = true;
+        let mut s = State::new(dir.clone(), cfg, msgs);
+        s.guild_id = Some("9".into());
+        s.webhooks.insert("123".into(), ("55".into(), "tok".into()));
+        let link = crate::linking::Link { uuid: "u3".into(), name: "LeeMC".into(), discord_name: "lee".into() };
+        s.links.accounts.insert("3".into(), link);
+        let reply = |s: &mut State, mut request: crate::http::Request, status: u16, body: Value| {
+            let body = serde_json::to_vec(&body).unwrap();
+            request.callback.take().unwrap()(s, Response { status, body });
+        };
+        let body = |request: &crate::http::Request| -> Value {
+            serde_json::from_slice(request.body.as_ref().unwrap()).unwrap()
+        };
+        let head = |uuid: &str| format!("https://mc-heads.net/avatar/{uuid}/128");
+
+        // Not linked: nothing to ask, the head.
+        on_chat(&mut s, "+Odne_", "u1", "hi_there");
+        let sent = s.http.take_waiting();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/api/v10/webhooks/55/tok");
+        let message = body(&sent[0]);
+        assert_eq!(message["username"], "+Odne_");
+        assert_eq!(message["content"], "hi_there");
+        assert_eq!(message["avatar_url"], head("u1"));
+
+        // Linked: asked once, then used.
+        discord::refresh_picture(&mut s, "u3");
+        discord::refresh_picture(&mut s, "u3");
+        let mut asked = s.http.take_waiting();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "/api/v10/guilds/9/members/3");
+        let picture = |s: &mut State| {
+            on_chat(s, "LeeMC", "u3", "hi");
+            let mut sent = s.http.take_waiting();
+            assert_eq!(sent.len(), 1);
+            body(&sent.remove(0))["avatar_url"].as_str().unwrap().to_string()
+        };
+        assert_eq!(picture(&mut s), head("u3"));
+        reply(&mut s, asked.remove(0), 200, json!({ "avatar": null, "user": { "id": "3", "avatar": "abc" } }));
+        assert_eq!(picture(&mut s), "https://cdn.discordapp.com/avatars/3/abc.png?size=128");
+        discord::learn_picture(&mut s, "3", &json!({ "avatar": "srv" }), &json!({ "avatar": "abc" }));
+        assert_eq!(picture(&mut s), "https://cdn.discordapp.com/guilds/9/users/3/avatars/srv.png?size=128");
+        discord::learn_picture(&mut s, "3", &json!({}), &json!({ "avatar": null }));
+        assert_eq!(picture(&mut s), head("u3"));
+        discord::learn_picture(&mut s, "4", &json!({}), &json!({ "avatar": "x" }));
+        assert!(!s.pictures.contains_key("4"));
+
+        // The webhook was deleted: the bot says it, and the next message makes a new webhook.
+        on_chat(&mut s, "+Odne_", "u1", "lost?");
+        let request = s.http.take_waiting().remove(0);
+        reply(&mut s, request, 404, json!({}));
+        let sent = s.http.take_waiting();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/api/v10/channels/123/messages");
+        assert_eq!(body(&sent[0])["content"], "**+Odne\\_** » lost?");
+        on_chat(&mut s, "+Odne_", "u1", "again");
+        let paths: Vec<_> = s.http.take_waiting().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/api/v10/channels/123/webhooks", "/api/v10/channels/123/messages"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

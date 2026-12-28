@@ -182,6 +182,8 @@ pub struct State {
     /// channel id → (webhook id, token)
     pub webhooks: HashMap<String, (String, String)>,
     pub webhook_pending: BTreeSet<String>,
+    /// Discord user id → profile picture, of linked players
+    pub pictures: HashMap<String, Picture>,
     pub links: Links,
     pub codes: HashMap<String, PendingCode>,
     pub online: Vec<OnlinePlayer>,
@@ -202,6 +204,13 @@ pub struct State {
     pub next_presence: Instant,
     pub next_topic: Instant,
     pub warned_no_token: bool,
+}
+
+/// The profile picture of a linked Discord account.
+pub struct Picture {
+    /// None if they have not set one.
+    pub url: Option<String>,
+    pub checked: Instant,
 }
 
 impl State {
@@ -230,6 +239,7 @@ impl State {
             member_ids: HashMap::new(),
             webhooks: HashMap::new(),
             webhook_pending: BTreeSet::new(),
+            pictures: HashMap::new(),
             links,
             codes: HashMap::new(),
             online: Vec::new(),
@@ -279,6 +289,14 @@ impl State {
             .replace("{uuid}", uuid)
             .replace("{username}", name)
             .replace("{size}", &size.to_string())
+    }
+
+    /// The picture for a player's chat: their linked Discord profile picture, or else their head.
+    pub fn chat_avatar(&self, uuid: &str, name: &str) -> String {
+        self.links
+            .by_uuid(uuid)
+            .and_then(|(id, _)| self.pictures.get(&id)?.url.clone())
+            .unwrap_or_else(|| self.avatar_for(uuid, name, 128))
     }
 
     pub fn presence_payload(&self) -> serde_json::Value {

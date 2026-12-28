@@ -71,7 +71,8 @@ blocked_roles_whitelist = false
 # Roles shown next to Discord names in game. Empty: all roles. Set role_selection_whitelist to show only these.
 role_selection = []
 role_selection_whitelist = false
-# Send game chat through a webhook with each player's name and head instead of the bot.
+# Send game chat through a webhook with each player's name instead of the bot. The picture is the player's linked
+# Discord profile picture, or else their head. Needs Manage Webhooks.
 webhook_delivery = false
 
 # Role name → shorter name shown in game

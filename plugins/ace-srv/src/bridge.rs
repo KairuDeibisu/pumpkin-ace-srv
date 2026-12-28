@@ -172,6 +172,9 @@ fn on_ready(s: &mut State, d: &Value) {
             discord::ensure_webhook(s, &ch);
         }
     }
+    for player in s.online.clone() {
+        discord::refresh_picture(s, &player.uuid);
+    }
 }
 
 fn any_event_webhook(s: &State) -> bool {
@@ -253,6 +256,9 @@ fn on_message(s: &mut State, m: &Value) {
     }
     if !is_our_guild(s, &m["guild_id"]) {
         return;
+    }
+    if m["webhook_id"].is_null() {
+        discord::learn_picture(s, &author_id, &m["member"], &m["author"]);
     }
     if s.cfg.console_channel().as_deref() == Some(channel.as_str()) {
         on_console_message(s, m, &author_id, &channel);
@@ -810,6 +816,7 @@ fn on_direct_message(s: &mut State, m: &Value, author_id: &str, channel: &str) {
             discord_name: discord_name.clone(),
         },
     );
+    discord::refresh_picture(s, &pending.uuid);
     let vars = [
         ("name", pending.name.clone()),
         ("uuid", pending.uuid.clone()),
