@@ -75,6 +75,9 @@ pub struct KnownPlayers {
     pub uuids: BTreeSet<String>,
 }
 
+/// Shortest time between two bot status changes. Discord limits how often a bot may send them.
+const PRESENCE_GAP: Duration = Duration::from_secs(5);
+
 /// How long a join or leave message counts repeats before the next one gets a new message.
 const REPEAT_WINDOW: Duration = Duration::from_secs(30 * 60);
 
@@ -202,6 +205,9 @@ pub struct State {
     pub started: Instant,
     pub presence_index: usize,
     pub next_presence: Instant,
+    /// What Discord shows now. None after a reconnect.
+    pub presence_shown: Option<serde_json::Value>,
+    pub presence_sent: Option<Instant>,
     pub next_topic: Instant,
     pub warned_no_token: bool,
 }
@@ -258,6 +264,8 @@ impl State {
             started: now,
             presence_index: 0,
             next_presence: now + Duration::from_secs(5),
+            presence_shown: None,
+            presence_sent: None,
             next_topic: now + Duration::from_secs(30),
             warned_no_token: false,
         }
@@ -314,6 +322,32 @@ impl State {
             ],
         );
         gateway::presence(&line, &self.cfg.presence.online_status)
+    }
+
+    /// The bot status to send now, if it is due to rotate or a player joined or left.
+    pub fn presence_due(&mut self, now: Instant) -> Option<serde_json::Value> {
+        if !self.gw.ready {
+            self.presence_shown = None;
+            return None;
+        }
+        if !self.cfg.presence.enabled {
+            return None;
+        }
+        if now >= self.next_presence {
+            self.next_presence =
+                now + Duration::from_secs(self.cfg.presence.rotate_minutes.max(1) * 60);
+            self.presence_index = self.presence_index.wrapping_add(1);
+        }
+        if self.presence_sent.is_some_and(|at| now.duration_since(at) < PRESENCE_GAP) {
+            return None;
+        }
+        let presence = self.presence_payload();
+        if self.presence_shown.as_ref() == Some(&presence) {
+            return None;
+        }
+        self.presence_sent = Some(now);
+        self.presence_shown = Some(presence.clone());
+        Some(presence)
     }
 
     /// Adds a line to the console channel mirror (sent in batches).
@@ -426,12 +460,8 @@ impl State {
             self.flush_console();
         }
 
-        if self.cfg.presence.enabled && self.gw.ready && now >= self.next_presence {
-            self.next_presence =
-                now + Duration::from_secs(self.cfg.presence.rotate_minutes.max(1) * 60);
-            self.presence_index = self.presence_index.wrapping_add(1);
-            let p = self.presence_payload();
-            self.gw.update_presence(p);
+        if let Some(presence) = self.presence_due(now) {
+            self.gw.update_presence(presence);
         }
 
         if self.cfg.topic.enabled && now >= self.next_topic {

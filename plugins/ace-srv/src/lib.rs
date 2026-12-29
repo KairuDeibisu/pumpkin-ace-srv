@@ -27,6 +27,17 @@ use std::time::Duration;
 static PUMP_TASK: AtomicU32 = AtomicU32::new(u32::MAX);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
+fn online_players(server: &pumpkin_plugin_api::Server) -> Vec<state::OnlinePlayer> {
+    server
+        .get_all_players()
+        .iter()
+        .map(|p| state::OnlinePlayer {
+            uuid: pumpkin_plugin_api::uuid::to_string(p.get_id()),
+            name: p.get_name(),
+        })
+        .collect()
+}
+
 struct AceSrv;
 
 impl Plugin for AceSrv {
@@ -70,14 +81,7 @@ impl Plugin for AceSrv {
 
         let server = context.get_server();
         let max = server.get_max_players();
-        let online: Vec<state::OnlinePlayer> = server
-            .get_all_players()
-            .iter()
-            .map(|p| state::OnlinePlayer {
-                uuid: pumpkin_plugin_api::uuid::to_string(p.get_id()),
-                name: p.get_name(),
-            })
-            .collect();
+        let online = online_players(&server);
         state::with(|s| {
             s.max_players = max;
             s.online = online;
@@ -89,7 +93,10 @@ impl Plugin for AceSrv {
                 let n = TICKS.fetch_add(1, Ordering::Relaxed);
                 if n % 100 == 0 {
                     let (tps, mspt) = (server.get_tps(), server.get_mspt());
+                    // corrects the list if a join or leave event was missed
+                    let online = online_players(&server);
                     state::with(|s| {
+                        s.online = online;
                         s.tps = tps;
                         s.mspt = mspt;
                     });

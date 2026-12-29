@@ -1,3 +1,7 @@
+## Ace SRV 0.1.8
+
+- The player count in the bot's status changes within seconds of a join or leave, instead of only when the status rotates
+
 ## Ace SRV 0.1.7
 
 - Webhook chat shows the linked Discord profile picture. Players without one show their Minecraft head

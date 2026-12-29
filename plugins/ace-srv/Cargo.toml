@@ -1,6 +1,6 @@
 [package]
 name = "ace-srv"
-version = "0.1.7"
+version = "0.1.8"
 description = "Ace SRV: a Discord to Minecraft chat bridge for Pumpkin, ported from DiscordSRV"
 license = "GPL-3.0-or-later"
 edition.workspace = true

@@ -420,6 +420,40 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_status_follows_the_player_count() {
+        let dir = std::env::temp_dir().join(format!("ace-srv-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_string();
+        let (cfg, msgs) = crate::config::load_all(&dir).unwrap();
+        let mut s = State::new(dir.clone(), cfg, msgs);
+        s.max_players = 300;
+        let player = |n: &str| OnlinePlayer { uuid: n.into(), name: n.into() };
+        let start = std::time::Instant::now();
+        let at = |s: &mut State, secs: u64| {
+            s.presence_due(start + std::time::Duration::from_secs(secs))
+                .map(|p| p["activities"][0]["name"].as_str().unwrap().to_string())
+        };
+        assert_eq!(at(&mut s, 10), None, "not connected yet");
+        s.gw.ready = true;
+        assert_eq!(at(&mut s, 11).as_deref(), Some("0/300 players"));
+        assert_eq!(at(&mut s, 20), None, "nothing changed");
+        s.online = vec![player("a"), player("b")];
+        assert_eq!(at(&mut s, 21).as_deref(), Some("2/300 players"));
+        s.online.clear();
+        assert_eq!(at(&mut s, 22), None, "too soon after the last one");
+        assert_eq!(at(&mut s, 26).as_deref(), Some("0/300 players"));
+        assert_eq!(at(&mut s, 140).as_deref(), Some("Minecraft"), "rotates");
+        s.online.push(player("a"));
+        assert_eq!(at(&mut s, 150), None, "this status has no count");
+        assert_eq!(at(&mut s, 270).as_deref(), Some("1/300 players"));
+        s.gw.ready = false;
+        assert_eq!(at(&mut s, 280), None);
+        s.gw.ready = true;
+        assert_eq!(at(&mut s, 281).as_deref(), Some("1/300 players"), "again after a reconnect");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn players_in_the_game_are_not_pinged() {
         let dir = std::env::temp_dir().join(format!("ace-srv-ping-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
