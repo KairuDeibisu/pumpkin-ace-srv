@@ -46,10 +46,14 @@ pub async fn register(context: &Context) -> pumpkin_plugin_api::Result<()> {
     .then(CommandNode::literal("link").execute(Sub::Link))
     .then(CommandNode::literal("unlink").execute(Sub::Unlink))
     .then(CommandNode::literal("linked").execute(Sub::Linked))
-    .then(CommandNode::literal("reload").execute(Sub::Reload))
+    .then(
+        CommandNode::literal("reload")
+            .require_permission(PERM_ADMIN)
+            .execute(Sub::Reload),
+    )
     .then(CommandNode::literal("help").execute(Sub::Help))
     .then(
-        CommandNode::literal("broadcast").then(
+        CommandNode::literal("broadcast").require_permission(PERM_ADMIN).then(
             CommandNode::argument("message", &ArgumentType::String(StringType::Greedy))
                 .execute(Sub::Broadcast),
         ),

@@ -1,3 +1,7 @@
+## Ace SRV 0.1.9
+
+- `/discord reload` and `/discord broadcast` only show up for players who may use them
+
 ## Ace SRV 0.1.8
 
 - The player count in the bot's status changes within seconds of a join or leave, instead of only when the status rotates
