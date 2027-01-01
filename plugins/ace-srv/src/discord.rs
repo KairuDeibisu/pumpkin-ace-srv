@@ -30,6 +30,30 @@ pub fn register_slash_commands(state: &mut State, application: &str, guild: &str
                 "required": true
             }]
         }),
+        json!({ "type": 1, "name": "unsubscribe", "description": "Remove the SMP role from yourself" }),
+        json!({
+            "type": 1,
+            "name": "whitelist",
+            "description": "Manage the Minecraft whitelist (linked level 4 operators only)",
+            "options": [{
+                "type": 1,
+                "name": "add",
+                "description": "Add a player to the whitelist",
+                "options": [
+                    {
+                        "type": 3,
+                        "name": "name",
+                        "description": "Java username, or Xbox gamertag with bedrock",
+                        "required": true
+                    },
+                    {
+                        "type": 5,
+                        "name": "bedrock",
+                        "description": "The player is on Bedrock, so name is an Xbox gamertag"
+                    }
+                ]
+            }]
+        }),
     ];
     for command in commands {
         // POST updates our named commands without removing any other guild commands.
@@ -65,12 +89,17 @@ impl InteractionReply {
     }
 
     pub fn defer(&self, state: &mut State, id: &str, action: Action) {
+        self.defer_then(state, id, move |state| state.actions.push(action));
+    }
+
+    /// Runs `then` once Discord knows that the answer will take a moment.
+    fn defer_then(&self, state: &mut State, id: &str, then: impl FnOnce(&mut State) + Send + 'static) {
         let request = self
             .callback(id)
             .json(&json!({ "type": 5, "data": { "flags": 64 } }))
             .then(move |state, response| {
                 if response.ok() {
-                    state.actions.push(action);
+                    then(state);
                 }
             });
         state.http.send(request);
@@ -185,6 +214,29 @@ pub fn set_role(state: &mut State, user: &str, role_id: &str, add: bool) {
         format!("/guilds/{guild}/members/{user}/roles/{role_id}"),
     );
     state.http.send(req);
+}
+
+/// Takes the SMP role from who used the slash command `id`.
+pub fn take_smp_role(
+    state: &mut State,
+    reply: InteractionReply,
+    id: &str,
+    guild: &str,
+    user: &str,
+    role: &str,
+) {
+    let path = format!("/guilds/{guild}/members/{user}/roles/{role}");
+    reply.clone().defer_then(state, id, move |state| {
+        let request = bot(state, Method::Delete, path).then(move |state, response| {
+            let message = if response.ok() {
+                "You no longer have the SMP role."
+            } else {
+                "Could not remove the SMP role. Please try again later."
+            };
+            reply.finish(state, message);
+        });
+        state.http.send(request);
+    });
 }
 
 pub fn role_id_by_name(state: &State, name: &str) -> Option<String> {

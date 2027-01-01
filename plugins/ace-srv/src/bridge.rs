@@ -10,6 +10,8 @@ use crate::util;
 use regex::Regex;
 use serde_json::Value;
 
+const SMP_ROLE: &str = "SMP";
+
 pub fn on_dispatch(s: &mut State, t: &str, d: Value) {
     match t {
         "READY" => on_ready(s, &d),
@@ -59,6 +61,9 @@ fn on_interaction(s: &mut State, interaction: &Value) {
     let channel = interaction["channel_id"]
         .as_str()
         .or_else(|| interaction["channel"]["id"].as_str());
+    if data["name"] == "unsubscribe" {
+        return unsubscribe(s, interaction, reply, id);
+    }
     if !channel.is_some_and(|channel| s.cfg.channels.values().any(|id| id == channel)) {
         reply.respond(s, id, "Use this command in a Minecraft bridge channel.");
         return;
@@ -89,19 +94,31 @@ fn on_interaction(s: &mut State, interaction: &Value) {
                 reply.respond(s, id, "Enter a single Minecraft console command.");
                 return;
             }
-            let user = &interaction["member"]["user"];
-            let Some(author_id) = user["id"].as_str() else {
+            let Some((author_id, who)) = interaction_author(interaction) else {
                 reply.respond(s, id, "Could not identify your Discord account.");
                 return;
             };
-            let who = user["global_name"]
-                .as_str()
-                .or(user["username"].as_str())
-                .unwrap_or("Unknown")
-                .to_owned();
             let action = Action::ConsoleIfLinkedOp {
                 command: command.to_owned(),
-                author_id: author_id.to_owned(),
+                author_id,
+                reply: reply.clone(),
+                who,
+            };
+            reply.defer(s, id, action);
+        }
+        Some("whitelist") => {
+            let (name, command) = match whitelist_command(&data["options"][0]) {
+                Ok(parsed) => parsed,
+                Err(why) => return reply.respond(s, id, why),
+            };
+            let Some((author_id, who)) = interaction_author(interaction) else {
+                reply.respond(s, id, "Could not identify your Discord account.");
+                return;
+            };
+            let action = Action::WhitelistIfLinkedOp {
+                name,
+                command,
+                author_id,
                 reply: reply.clone(),
                 who,
             };
@@ -109,6 +126,54 @@ fn on_interaction(s: &mut State, interaction: &Value) {
         }
         _ => {}
     }
+}
+
+/// Takes the SMP role from who asks. Works in every channel.
+fn unsubscribe(s: &mut State, interaction: &Value, reply: discord::InteractionReply, id: &str) {
+    let found = discord::role_id_by_name(s, SMP_ROLE);
+    let (Some(role), Some(guild), Some((user, _))) =
+        (found, s.guild_id.clone(), interaction_author(interaction))
+    else {
+        return reply.respond(s, id, "Could not remove the SMP role. Please try again later.");
+    };
+    if !member_role_ids(interaction).contains(&role) {
+        return reply.respond(s, id, "You don't have the SMP role.");
+    }
+    discord::take_smp_role(s, reply, id, &guild, &user, &role);
+}
+
+/// Id and name of who used a slash command.
+fn interaction_author(interaction: &Value) -> Option<(String, String)> {
+    let user = &interaction["member"]["user"];
+    let who = user["global_name"]
+        .as_str()
+        .or(user["username"].as_str())
+        .unwrap_or("Unknown");
+    Some((user["id"].as_str()?.to_owned(), who.to_owned()))
+}
+
+/// The player `/whitelist add` is for, and the Minecraft command that adds them.
+fn whitelist_command(subcommand: &Value) -> Result<(String, String), &'static str> {
+    if subcommand["name"] != "add" {
+        return Err("Use /whitelist add.");
+    }
+    let option = |name: &str| {
+        let options = subcommand["options"].as_array()?;
+        Some(&options.iter().find(|option| option["name"] == name)?["value"])
+    };
+    let name = option("name").and_then(Value::as_str).unwrap_or_default().trim();
+    if option("bedrock").and_then(Value::as_bool).unwrap_or(false) {
+        // Pumpkin Utils checks the rest.
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err("Enter a valid Xbox gamertag.");
+        }
+        return Ok((name.to_owned(), format!("bedrock whitelist {name}")));
+    }
+    let valid = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !(1..=16).contains(&name.len()) || !name.chars().all(valid) {
+        return Err("Enter a valid Java username. For an Xbox gamertag, set bedrock to True.");
+    }
+    Ok((name.to_owned(), format!("whitelist add {name}")))
 }
 
 fn is_our_guild(s: &State, id: &Value) -> bool {
@@ -931,6 +996,24 @@ mod tests {
             assert_eq!(relayed_player(format, other), None);
         }
         assert_eq!(relayed_player("%message%", "Bob » hi"), None);
+    }
+
+    #[test]
+    fn whitelist_commands() {
+        let run = |name: &str, bedrock: Option<bool>| {
+            let mut options = vec![serde_json::json!({ "name": "name", "value": name })];
+            options.extend(bedrock.map(|b| serde_json::json!({ "name": "bedrock", "value": b })));
+            whitelist_command(&serde_json::json!({ "name": "add", "options": options }))
+        };
+        let command = |name, bedrock| run(name, bedrock).map(|(_, command)| command);
+        assert_eq!(command("Notch", None).unwrap(), "whitelist add Notch");
+        assert_eq!(command(" Notch ", Some(false)).unwrap(), "whitelist add Notch");
+        assert_eq!(command("Mr Ceyx", Some(true)).unwrap(), "bedrock whitelist Mr Ceyx");
+        for name in ["", "@a", "a b", "Mr Ceyx", "+Odne_", "a\nstop", "12345678901234567"] {
+            assert!(run(name, None).is_err(), "{name}");
+        }
+        assert!(run("a\nstop", Some(true)).is_err());
+        assert!(whitelist_command(&serde_json::json!({ "name": "remove" })).is_err());
     }
 
     #[test]

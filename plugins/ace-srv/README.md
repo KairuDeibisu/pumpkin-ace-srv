@@ -42,6 +42,17 @@ A Discord ⇄ Minecraft bridge for [Pumpkin](https://github.com/Pumpkin-MC/Pumpk
 
 `/acesrv` is an alias.
 
+On Discord, in a bridge channel:
+
+| Command | Who |
+| --- | --- |
+| `/ip`, `/list` | everyone |
+| `/unsubscribe` (in any channel) | everyone; removes their own SMP role |
+| `/console <command>` | linked level 4 operators |
+| `/whitelist add <name> [bedrock]` | linked level 4 operators |
+
+`/whitelist add` with `bedrock` runs `/bedrock whitelist` from Pumpkin Utils.
+
 ## Files
 
 All in `plugins/data/ace-srv/`: `config.toml`, `messages.toml` (every text, with MiniMessage-style tags for the

@@ -1,3 +1,8 @@
+## Ace SRV 0.1.10
+
+- `/whitelist add` on Discord whitelists a Java player, or an Xbox gamertag with `bedrock`, and announces it in the chat channel. Linked level 4 operators only, as for `/console`
+- `/unsubscribe` on Discord removes the SMP role from whoever uses it
+
 ## Ace SRV 0.1.9
 
 - `/discord reload` and `/discord broadcast` only show up for players who may use them

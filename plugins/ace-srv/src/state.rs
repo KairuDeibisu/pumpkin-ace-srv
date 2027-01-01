@@ -10,7 +10,7 @@ use crate::http::{Http, Response};
 use crate::linking::Links;
 use crate::text::Rich;
 use crate::{bridge, discord, util};
-use pumpkin_plugin_api::Server;
+use pumpkin_plugin_api::{Server, text::TextComponent};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
     Mutex,
@@ -30,6 +30,14 @@ pub enum Action {
     Console(String),
     /// Run a Discord slash command only if its currently linked Minecraft account is a level 4 operator.
     ConsoleIfLinkedOp {
+        command: String,
+        author_id: String,
+        reply: discord::InteractionReply,
+        who: String,
+    },
+    /// Whitelist a player under the same condition, and announce it in the chat channel if that worked.
+    WhitelistIfLinkedOp {
+        name: String,
         command: String,
         author_id: String,
         reply: discord::InteractionReply,
@@ -511,6 +519,15 @@ impl Drop for FlushGuard {
     }
 }
 
+/// Only linked accounts that are level 4 operators in ops.json may run console commands from Discord.
+fn is_linked_op(server: &Server, author_id: &str) -> bool {
+    with(|s| s.links.by_discord(author_id))
+        .flatten()
+        .and_then(|link| pumpkin_plugin_api::uuid::parse(&link.uuid))
+        .and_then(|id| server.get_op_manager().get_op(id))
+        .is_some_and(|op| op.level == pumpkin_plugin_api::permission::PermissionLevel::Four)
+}
+
 /// Serializes async action batches so console capture markers cannot overlap.
 pub async fn flush_actions(server: &Server) {
     if FLUSHING.swap(true, Ordering::Acquire) {
@@ -552,16 +569,7 @@ pub async fn flush_actions(server: &Server) {
                 reply,
                 who,
             } => {
-                let linked_uuid = with(|s| s.links.by_discord(&author_id))
-                    .flatten()
-                    .and_then(|link| pumpkin_plugin_api::uuid::parse(&link.uuid));
-                // Only level 4 operators in ops.json may use the Discord console.
-                let allowed = linked_uuid.is_some_and(|id| {
-                    server.get_op_manager().get_op(id).is_some_and(|op| {
-                        op.level == pumpkin_plugin_api::permission::PermissionLevel::Four
-                    })
-                });
-                if allowed {
+                if is_linked_op(server, &author_id) {
                     with(|s| {
                         bridge::log_console_usage(s, &command, &who, &author_id);
                     });
@@ -588,6 +596,41 @@ pub async fn flush_actions(server: &Server) {
                         reply.finish(s, "Only linked level 4 operators can use /console.");
                     });
                 }
+            }
+            Action::WhitelistIfLinkedOp {
+                name,
+                command,
+                author_id,
+                reply,
+                who,
+            } => {
+                if !is_linked_op(server, &author_id) {
+                    with(|s| reply.finish(s, "Only linked level 4 operators can use /whitelist."));
+                    continue;
+                }
+                with(|s| bridge::log_console_usage(s, &command, &who, &author_id));
+                let result = server
+                    .try_execute_command(
+                        command,
+                        pumpkin_plugin_api::server::CommandSender::Console,
+                    )
+                    .await;
+                let name = bridge::escape_markdown(&name);
+                with(|s| match result {
+                    Ok(0) => reply.finish(s, &format!("**{name}** is already whitelisted.")),
+                    Ok(_) => {
+                        reply.finish(s, &format!("Added **{name}** to the whitelist."));
+                        if let Some(channel) = s.cfg.channel("global") {
+                            let text = format!(":white_check_mark: **{name}** has been whitelisted!");
+                            discord::send_text(s, &channel, &text);
+                        }
+                    }
+                    Err(failure) => {
+                        let why = TextComponent::from_json(&failure.message_json)
+                            .map_or(failure.message_json, |message| message.get_text());
+                        reply.finish(s, &format!("Could not whitelist **{name}**: {why}"));
+                    }
+                });
             }
         }
     }
