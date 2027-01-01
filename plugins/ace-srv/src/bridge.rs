@@ -167,7 +167,7 @@ fn whitelist_command(subcommand: &Value) -> Result<(String, String), &'static st
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("Enter a valid Xbox gamertag.");
         }
-        return Ok((name.to_owned(), format!("bedrock whitelist {name}")));
+        return Ok((name.to_owned(), format!("bedrock whitelist add {name}")));
     }
     let valid = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if !(1..=16).contains(&name.len()) || !name.chars().all(valid) {
@@ -1008,7 +1008,7 @@ mod tests {
         let command = |name, bedrock| run(name, bedrock).map(|(_, command)| command);
         assert_eq!(command("Notch", None).unwrap(), "whitelist add Notch");
         assert_eq!(command(" Notch ", Some(false)).unwrap(), "whitelist add Notch");
-        assert_eq!(command("Mr Ceyx", Some(true)).unwrap(), "bedrock whitelist Mr Ceyx");
+        assert_eq!(command("Mr Ceyx", Some(true)).unwrap(), "bedrock whitelist add Mr Ceyx");
         for name in ["", "@a", "a b", "Mr Ceyx", "+Odne_", "a\nstop", "12345678901234567"] {
             assert!(run(name, None).is_err(), "{name}");
         }

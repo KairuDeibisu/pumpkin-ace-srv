@@ -51,7 +51,7 @@ On Discord, in a bridge channel:
 | `/console <command>` | linked level 4 operators |
 | `/whitelist add <name> [bedrock]` | linked level 4 operators |
 
-`/whitelist add` with `bedrock` runs `/bedrock whitelist` from Pumpkin Utils.
+`/whitelist add` with `bedrock` runs `/bedrock whitelist add` from Pumpkin Utils 0.5.6 or newer.
 
 ## Files
 

@@ -1,3 +1,7 @@
+## Ace SRV 0.1.11
+
+- `/whitelist add` with `bedrock` uses the new `/bedrock whitelist add` of Pumpkin Utils 0.5.6
+
 ## Ace SRV 0.1.10
 
 - `/whitelist add` on Discord whitelists a Java player, or an Xbox gamertag with `bedrock`, and announces it in the chat channel. Linked level 4 operators only, as for `/console`
